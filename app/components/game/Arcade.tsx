@@ -3,11 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { BookOpen, Gamepad2, Sparkles, Ticket } from "lucide-react";
 import { GameScreen, ARCADE_TABS } from "./GameScreen";
-import { isCancel, readable } from "@/components/TxButton";
-import { A } from "@/lib/contracts";
-import { ONE_YOCTO, TGAS } from "@/lib/near";
-import { useWallet } from "@/lib/wallet";
-import { ARCADE, fetchTickets, landed, useTickets, type TicketsJson } from "@/lib/game/arcade";
+import { readable } from "@/lib/errors";
+import { ARCADE } from "@/lib/game/arcade";
+import { useChain, type ArcadeAction } from "@/lib/game/chain";
 import { sound } from "@/lib/game/sound";
 
 // ---------------------------------------------------------------- Stacker (free play)
@@ -180,29 +178,20 @@ type Playing = null | "stacker" | "claw";
 type Result = null | { game: "stacker" | "claw"; won: boolean; text: string; ok: boolean; retry?: boolean };
 
 export default function Arcade() {
-  const { call, accountId } = useWallet();
-  const { t, season, refetch } = useTickets();
+  const chain = useChain(), accountId = chain.useAccount();
+  const { t, season, refetch } = chain.useTickets();
   const [playing, setPlaying] = useState<Playing>(null), [result, setResult] = useState<Result>(null);
   const [busy, setBusy] = useState(""), [err, setErr] = useState(""), [note, setNote] = useState(""), [rules, setRules] = useState<null | "stacker" | "claw">(null);
 
-  /**
-   * Send one transaction, then let the chain decide: `done(before, now)` says whether it landed. Some wallets (Meteor)
-   * report "closed the window" or never answer even after sending, so a reply alone is never trusted.
-   * "cancel" = the player closed the wallet and nothing landed.
-   */
-  async function tx(label: string, c: Parameters<typeof call>[0], done: (before: TicketsJson, now: TicketsJson) => boolean): Promise<"ok" | "cancel" | "fail"> {
-    if (!accountId) return "fail";
+  const send = chain.useArcade();
+  async function tx(label: string, action: ArcadeAction) {
     setBusy(label); setErr("");
     try {
-      const before = await fetchTickets(accountId);
-      let m = "";
-      try { const r = await call(c); if (r.failure) m = r.failure; } catch (e) { m = (e as Error)?.message ?? String(e); }
-      if (/Smart contract panicked/.test(m)) { setErr(readable(m)); return "fail"; }
-      if (await landed(async () => done(before, await fetchTickets(accountId)), m && isCancel(m) ? 6 : 14)) return "ok";
-      if (m && isCancel(m)) return "cancel";
-      setErr(readable(m || "It did not go through. Try again."));
-      return "fail";
-    } finally { setBusy(""); refetch(); }
+      const r = await send(action);
+      if (r.error) setErr(r.error);
+      return r.status;
+    } catch (e) { setErr(readable((e as Error)?.message ?? String(e))); return "fail"; }
+    finally { setBusy(""); refetch(); }
   }
 
   /** Free play: the game first, then claim the Pack Ticket (if today's 3 are not used up). */
@@ -212,14 +201,14 @@ export default function Arcade() {
     await claimTicket(won);
   }
   async function claimTicket(won: boolean) {
-    const r = await tx("Claiming your ticket…", { receiverId: A.game!, methodName: "arcade_free_play", args: {}, gas: TGAS(20) }, (b, n) => n.pack > b.pack);
+    const r = await tx("Claiming your ticket…", "ticket");
     setResult({ game: "stacker", won, ok: r === "ok", retry: r !== "ok",
       text: r === "ok" ? "+1 Pack Ticket. Open a free trial pack with it." : r === "cancel" ? "You closed the wallet before claiming. Your ticket is still waiting: claim it now." : "Your ticket could not be claimed. Try again." });
   }
 
   /** Paid play: insert 2 tUSD first, then play. A paid play survives a reload (it waits as claw_pending). */
   async function insertCoin() {
-    const r = await tx("Inserting 2 tUSD…", { receiverId: A.tusd!, methodName: "ft_transfer_call", args: { receiver_id: A.game, amount: ARCADE.clawPrice, msg: JSON.stringify({ action: "arcade_claw" }) }, deposit: ONE_YOCTO, gas: TGAS(60) }, (b, n) => n.claw_pending > b.claw_pending);
+    const r = await tx("Inserting 2 tUSD…", "coin");
     if (r === "ok") setPlaying("claw");
     else if (r === "cancel") setNote("You closed the wallet, so nothing was charged.");
   }
@@ -229,7 +218,7 @@ export default function Arcade() {
   }
   /** The result is kept on screen until it is saved, so closing the wallet never throws away a grab. */
   async function saveClaw(won: boolean) {
-    const r = await tx("Saving your result…", { receiverId: A.game!, methodName: "arcade_claw_result", args: { won }, gas: TGAS(20) }, (b, n) => n.season_win + n.season_lose > b.season_win + b.season_lose);
+    const r = await tx("Saving your result…", won ? "claw-won" : "claw-lost");
     setResult({ game: "claw", won, ok: r === "ok", retry: r !== "ok",
       text: r === "ok" ? `+1 Season Ticket. ${won ? "Nice grab: better odds of a rare card." : "Open it for your White Flare card."}` : r === "cancel" ? "You closed the wallet before saving. Your result is kept: save it to get your Season Ticket." : "Your result could not be saved yet. Try again." });
   }
@@ -242,7 +231,7 @@ export default function Arcade() {
   return <GameScreen title="ARCADE" tabs={ARCADE_TABS}>
     <div className="arc-wallet" aria-label="Your tickets">
       <span><Ticket size={16} /><b>{t?.pack ?? 0}</b> Pack</span>
-      <span className="season"><Sparkles size={16} /><b>{season}</b> Season</span>
+      {chain.season && <span className="season"><Sparkles size={16} /><b>{season}</b> Season</span>}
       <span className="free"><b>{t?.free_left ?? ARCADE.freePerDay}</b>/{ARCADE.freePerDay} free today</span>
     </div>
 
@@ -250,7 +239,7 @@ export default function Arcade() {
       <h2>{result.game === "stacker" ? (result.won ? "You reached the top!" : "Good try!") : result.won ? "You grabbed one!" : "Missed, but…"}</h2>
       <p>{result.text}</p>
       <div className="arc-actions">
-        {result.ok && <Link className="cm-btn cm-play qm-btn" href={result.game === "claw" ? "/packs?tab=season" : "/packs"}>{result.game === "claw" ? "OPEN WHITE FLARE" : "OPEN A PACK"}</Link>}
+        {result.ok && <Link className="cm-btn cm-play qm-btn" href={chain.prefix + (result.game === "claw" ? "/packs?tab=season" : "/packs")}>{result.game === "claw" ? "OPEN WHITE FLARE" : "OPEN A PACK"}</Link>}
         {result.retry && <button className="cm-btn cm-play qm-btn" disabled={!!busy} onClick={() => (result.game === "claw" ? saveClaw(result.won) : claimTicket(result.won))}>{result.game === "claw" ? "SAVE RESULT" : "CLAIM TICKET"}</button>}
         <button className="cm-btn cm-collection qm-btn" onClick={() => setResult(null)}>BACK TO ARCADE</button>
       </div>
@@ -265,19 +254,19 @@ export default function Arcade() {
         <button className="arc-rules-btn" onClick={() => setRules("stacker")}><BookOpen size={15} />Rules</button>
         <button className="cm-btn cm-packs qm-btn" disabled={!!busy} onClick={() => { setErr(""); setPlaying("stacker"); }}>{t && t.free_left <= 0 ? "PLAY FOR FUN" : "PLAY FREE"}</button>
       </section>
-      <section className="qm-card gs-card arc-machine claw">
+      {chain.season && <section className="qm-card gs-card arc-machine claw">
         <span className="arc-tag paid">2 tUSD</span>
         <div className="arc-art" aria-hidden><b /><i /><i /><i /></div>
         <h2>Claw</h2>
         <p>Grab a capsule. Every play wins a <b>Season Ticket</b>.</p>
         <button className="arc-rules-btn" onClick={() => setRules("claw")}><BookOpen size={15} />Rules</button>
         <button className="cm-btn cm-ranked qm-btn" disabled={!!busy || !accountId} onClick={() => { setNote(""); pending > 0 ? setPlaying("claw") : insertCoin(); }}>{pending > 0 ? `PLAY (${pending} PAID)` : "INSERT 2 tUSD"}</button>
-      </section>
+      </section>}
     </div>}
 
     {busy && <p className="arc-busy" role="status"><Gamepad2 size={16} />{busy}</p>}
     {note && !busy && <p className="arc-busy" role="status">{note}</p>}
-    {err && <p className="arc-err" role="alert">{err} {/tUSD|balance|enough/i.test(err) && <Link href="/deposit">Get free coins</Link>}</p>}
+    {err && <p className="arc-err" role="alert">{err} {/tUSD|balance|enough/i.test(err) && <Link href={chain.prefix + "/deposit"}>Get free coins</Link>}</p>}
     {rules && <Rules game={rules} onClose={() => setRules(null)} />}
   </GameScreen>;
 }

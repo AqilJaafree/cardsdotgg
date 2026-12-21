@@ -1,6 +1,6 @@
 // The rollup connection for one match. No React and no wallet library, so scripts/e2e-rollup.ts drives the same code.
 import { ComputeBudgetProgram, Connection, PublicKey, Transaction, type Keypair, type TransactionInstruction } from "@solana/web3.js";
-import { DELEGATION_PROGRAM_ID, DISCRIMINATORS, PROGRAM_ID, Status, LOBBY_SECS, decodeDuel, decodeProfile, type Profile, type RollupDuel } from "./program";
+import { DELEGATION_PROGRAM_ID, DISCRIMINATORS, DUEL_SIZE, PROGRAM_ID, Status, LOBBY_SECS, decodeDuel, decodeProfile, type Profile, type RollupDuel } from "./program";
 
 export const BASE_RPC = process.env.NEXT_PUBLIC_SOLANA_RPC || "https://rpc.magicblock.app/devnet";
 const ROUTER = process.env.NEXT_PUBLIC_MAGICBLOCK_ROUTER || "https://devnet-router.magicblock.app/";
@@ -37,22 +37,27 @@ export function nearestRegions(): Promise<Region[]> {
 }
 
 export type Lobby = { duel: PublicKey; region: Region; state: RollupDuel };
+/** For anyone, not a challenge to one player. */
+export const isOpen = (l: Lobby) => l.state.guest.equals(PublicKey.default);
 type RawAccount = { pubkey: string; account: { data: [string, string] } };
 const accountsOf = (url: string, name: string, filters: object[] = []) =>
   rpc<RawAccount[]>(url, "getProgramAccounts", [PROGRAM_ID.toBase58(), { encoding: "base64", commitment: "confirmed", filters: [{ memcmp: { offset: 0, bytes: Buffer.from(DISCRIMINATORS[name]).toString("base64"), encoding: "base64" } }, ...filters] }]);
 
-/** Lobbies whose host is still there, nearest region first, then longest waiting. The rollup itself is the lobby list. */
+/**
+ * Lobbies this player may join, whose host is still there: challenges sent to them first, then open ones, nearest
+ * region first. The rollup itself is the lobby list.
+ */
 export async function openLobbies(me?: PublicKey): Promise<Lobby[]> {
   const found = await Promise.all((await nearestRegions()).map(async (region) => {
     try {
-      const rows = await accountsOf(region.url, "Duel", [{ memcmp: { offset: 8, bytes: Buffer.from([Status.open]).toString("base64"), encoding: "base64" } }]);
+      const rows = await accountsOf(region.url, "Duel", [{ dataSize: DUEL_SIZE }, { memcmp: { offset: 8, bytes: Buffer.from([Status.open]).toString("base64"), encoding: "base64" } }]);
       const now = Date.now() / 1000;
       return rows.map((r) => ({ duel: new PublicKey(r.pubkey), region, state: decodeDuel(Buffer.from(r.account.data[0], "base64")) }))
         // A few seconds of margin, so the join still lands inside the program's own limit.
-        .filter((l) => now - l.state.game.last_move_at < LOBBY_SECS - 8 && !(me && l.state.host.equals(me)));
+        .filter((l) => now - l.state.game.last_move_at < LOBBY_SECS - 8 && !(me && l.state.host.equals(me)) && (isOpen(l) || !!me?.equals(l.state.guest)));
     } catch { return []; }
   }));
-  return found.flat();
+  return found.flat().sort((a, b) => Number(isOpen(a)) - Number(isOpen(b)));
 }
 
 export async function leaderboard(top = 10): Promise<Profile[]> {

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { Send, Sparkles } from "lucide-react";
 import { readable } from "@/components/TxButton";
 import HoloCard from "./HoloCard";
+import dynamic from "next/dynamic";
 import type { TheaterCard } from "./CardTheater";
 import { A } from "@/lib/contracts";
 import { ONE_YOCTO, TGAS } from "@/lib/near";
@@ -13,8 +14,10 @@ import { SEASON } from "@/lib/game/catalog";
 import { rwaCards, type RwaCard, type RwaStockJson, type RwaTokenJson } from "@/lib/game/rwa";
 import type { SeasonJson } from "@/lib/game/useCollection";
 
+const CardTheater = dynamic(() => import("./CardTheater"), { ssr: false });
+
 /** Every season token (minted or still in packs), the stock and the season window, for the collection's season tab. */
-export function useSeasonCollection() {
+function useSeasonCollection() {
   const { accountId } = useWallet();
   const all = useView<RwaTokenJson[]>(A.game, "rwa_all", {}, { enabled: !!A.game, interval: 30000 });
   const stock = useView<RwaStockJson>(A.game, "rwa_stock", {}, { enabled: !!A.game, interval: 30000 });
@@ -23,13 +26,13 @@ export function useSeasonCollection() {
   const mine = (all.data ?? []).filter((t) => !!accountId && t.owner === accountId);
   return { accountId, byId, mine, stock: stock.data, season, refetch: () => { all.refetch(); stock.refetch(); } };
 }
-export type SeasonData = ReturnType<typeof useSeasonCollection>;
 
 /** The photo of a physical card as the card theater shows it. */
-export const theaterCard = (c: RwaCard, t?: RwaTokenJson): TheaterCard => ({ src: c.src, name: c.name, rarity: `${c.set} ${String(c.number).padStart(3, "0")} · token #${c.id}${t?.redeemed ? " · redeemed" : ""}` });
+const theaterCard = (c: RwaCard, t?: RwaTokenJson): TheaterCard => ({ src: c.src, name: c.name, rarity: `${c.set} ${String(c.number).padStart(3, "0")} · token #${c.id}${t?.redeemed ? " · redeemed" : ""}` });
 
 /** Season stats, in the same cream panel as the base collection's stats. */
-export function SeasonStats({ data }: { data: SeasonData }) {
+export function SeasonStats() {
+  const data = useSeasonCollection();
   const [now, setNow] = useState(() => Date.now() / 1000);
   useEffect(() => { const t = setInterval(() => setNow(Date.now() / 1000), 60000); return () => clearInterval(t); }, []);
   const days = data.season ? Math.max(0, Math.ceil((data.season.end - now) / 86400)) : 0;
@@ -43,7 +46,9 @@ export function SeasonStats({ data }: { data: SeasonData }) {
 }
 
 /** The 23 physical cards in the collection grid style: yours, pulled by someone else, still in packs, or redeemed. */
-export function SeasonGrid({ data, query, onlyOwned, onOnlyOwned, onInspect }: { data: SeasonData; query: string; onlyOwned: boolean; onOnlyOwned: (v: boolean) => void; onInspect: (c: RwaCard) => void }) {
+export function SeasonGrid({ query, onlyOwned, onOnlyOwned }: { query: string; onlyOwned: boolean; onOnlyOwned: (v: boolean) => void }) {
+  const data = useSeasonCollection();
+  const [inspect, setInspect] = useState<TheaterCard | null>(null);
   const { call } = useWallet();
   const [busy, setBusy] = useState<number | null>(null), [msg, setMsg] = useState("");
   const list = rwaCards.filter((c) => c.name.toLowerCase().includes(query.toLowerCase()) && (!onlyOwned || data.byId.get(c.id)?.owner === data.accountId && !!data.accountId));
@@ -69,7 +74,7 @@ export function SeasonGrid({ data, query, onlyOwned, onOnlyOwned, onInspect }: {
         : t?.owner ? <span className="uncollected">Pulled</span>
         : <span className="uncollected trial">In packs</span>;
       return <div key={c.id} className="season-cell">
-        <button className={`collection-card holo ${yours ? "owned" : "unowned"}`} onClick={() => onInspect(c)}>
+        <button className={`collection-card holo ${yours ? "owned" : "unowned"}`} onClick={() => setInspect(theaterCard(c, t))}>
           <div className="collection-image"><HoloCard rarity="Holo Rare"><img src={c.src} alt={c.name} loading="lazy" /></HoloCard>{badge}</div>
           <div><b>{c.name}</b><span>{String(c.number).padStart(3, "0")}</span></div>
           <small><Sparkles size={10} /> {c.set} · token #{c.id}</small>
@@ -80,5 +85,6 @@ export function SeasonGrid({ data, query, onlyOwned, onOnlyOwned, onInspect }: {
       </div>;
     })}</div>
     {!list.length && <div className="empty-collection"><Sparkles size={26} /><h2>{onlyOwned ? "No season cards yet." : "No cards found."}</h2><p>{onlyOwned ? "Every season pack holds one real card." : "Try another name."}</p><Link className="subtle-button" href="/packs">Open a season pack</Link></div>}
+    {inspect && <CardTheater ids={[0]} cards={[inspect]} title={`${SEASON.name} season`} inspection onDone={() => setInspect(null)} />}
   </>;
 }

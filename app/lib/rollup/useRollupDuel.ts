@@ -1,8 +1,8 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Connection, Keypair, PublicKey, type Transaction } from "@solana/web3.js";
-import { RollupMatch, baseStatus, nearestRegions, openLobbies, sendBase, waitForRollup } from "./match";
-import { ORACLE_SECS, RETRY_SECS, Status, cancelDuel, claimTimeout, decodeDuel, duelAddress, explain, finishDuel, forfeit, joinDuel, openDuel, ping, playTurn, retryRoll, settleDuel, type RollupDuel } from "./program";
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, type Transaction } from "@solana/web3.js";
+import { RollupMatch, baseStatus, nearestRegions, openLobbies, sendBase, waitForRollup, type Lobby } from "./match";
+import { ORACLE_SECS, RETRY_SECS, Status, cancelDuel, claimTimeout, decodeDuel, duelAddress, explain, finishDuel, forfeit, joinDuel, openDuel, ping, playTurn, playerAddress, retryRoll, settleDuel, type RollupDuel } from "./program";
 import type { Move } from "@/lib/game/duel";
 
 type Sign = (tx: Transaction) => Promise<Transaction>;
@@ -44,6 +44,9 @@ export function useRollupDuel(base: Connection, me: PublicKey | null, sign: Sign
     m.start();
   }, []);
 
+  // Leaving the screen closes the connection. The match itself is saved, so coming back picks it up.
+  useEffect(() => () => { run.current++; match.current?.stop(); match.current = undefined; }, []);
+
   // Pick up a match after a reload.
   useEffect(() => {
     drop(); setError("");
@@ -58,19 +61,21 @@ export function useRollupDuel(base: Connection, me: PublicKey | null, sign: Sign
     return drop;
   }, [me?.toBase58(), attach, drop]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const play = useCallback(async (deck: number) => {
+  /** `rival` opens a challenge for that player only. `lobby` joins that lobby and nothing else. */
+  const play = useCallback(async (deck: number, { rival, lobby: only }: { rival?: PublicKey; lobby?: Lobby } = {}) => {
     if (!me || !sign) return;
     drop(); setError(""); setPhase("searching");
     const mine = run.current;
     const session = Keypair.generate();
+    let opening = false; // only opening a lobby costs SOL; joining is free
     try {
-      const [regions, lobbies] = await Promise.all([nearestRegions(), openLobbies(me)]);
+      const [regions, lobbies, cards] = await Promise.all([nearestRegions(), only ? [only] : rival ? [] : openLobbies(me), base.getAccountInfo(playerAddress(me), "confirmed").then((i) => !!i)]);
       if (run.current !== mine) return;
       for (const lobby of lobbies.slice(0, 2)) {
         setPhase("signing");
         const m = new RollupMatch(lobby.region.url, lobby.duel, session);
         try {
-          await m.send(joinDuel(me, lobby.duel, session.publicKey, deck), sign);
+          await m.send(joinDuel(me, lobby.duel, session.publicKey, deck, cards), sign);
           if (run.current !== mine) return;
           store.write(me, { url: lobby.region.url, duel: lobby.duel.toBase58(), secret: [...session.secretKey], host: false });
           attach(m);
@@ -78,12 +83,12 @@ export function useRollupDuel(base: Connection, me: PublicKey | null, sign: Sign
         } catch (e) {
           m.stop();
           // Someone else took the seat or the host left: try the next lobby. Anything else is a real problem.
-          if (!/0x1772|0x1778|"Custom":600[28]/.test(String((e as Error)?.message))) throw e;
+          if (!/0x1772|0x1778|"Custom":600[28]/.test(String((e as Error)?.message)) || only) throw e;
         }
       }
-      setPhase("signing");
+      setPhase("signing"); opening = true;
       const region = regions[0], address = duelAddress(me, session.publicKey);
-      const ixs = openDuel(me, session.publicKey, deck, region.validator);
+      const ixs = openDuel(me, session.publicKey, deck, region.validator, { rival, cards });
       const stuck = await unsettled(base, me);
       await sendBase(base, me, stuck ? [stuck, ...ixs] : ixs, async (tx) => { const signed = await sign(tx); if (run.current === mine) setPhase("opening"); return signed; });
       store.write(me, { url: region.url, duel: address.toBase58(), secret: [...session.secretKey], host: true });
@@ -94,7 +99,9 @@ export function useRollupDuel(base: Connection, me: PublicKey | null, sign: Sign
       setPhase("waiting"); attach(m);
       void m.send(ping(session.publicKey, address)).catch(() => {});
     } catch (e) {
-      if (run.current === mine) { setPhase("idle"); setError(explain(e)); }
+      // Solana's error for an empty wallet does not say so, so look at the balance before showing it.
+      const poor = opening && /simulation failed/i.test(String((e as Error)?.message)) && await base.getBalance(me).then((b) => b < 0.02 * LAMPORTS_PER_SOL).catch(() => false);
+      if (run.current === mine) { setPhase("idle"); setError(explain(poor ? "insufficient funds" : e)); }
     }
   }, [me, sign, base, attach, drop]);
 

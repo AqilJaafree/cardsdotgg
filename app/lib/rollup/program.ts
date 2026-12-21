@@ -12,6 +12,10 @@ const VRF_QUEUE = new PublicKey(process.env.NEXT_PUBLIC_VRF_QUEUE || "5hBR571xnX
 const MAGIC_PROGRAM_ID = new PublicKey("Magic11111111111111111111111111111111111111");
 const MAGIC_CONTEXT_ID = new PublicKey("MagicContext1111111111111111111111111111111");
 
+const PACK_QUEUE = new PublicKey(process.env.NEXT_PUBLIC_PACK_QUEUE || "Cuj97ggrhhidhbu39TijNVqE74xvKJ69gDervRUXAxGh");
+
+/** Size of a `Duel` account. Lobbies left over from an older version of the program have another size and are skipped. */
+export const DUEL_SIZE = 1494;
 export const TURN_SECS = 60, LOBBY_SECS = 30, RETRY_SECS = 15, ORACLE_SECS = 180;
 export const Status = { open: 0, playing: 1, finished: 2, cancelled: 3 } as const;
 
@@ -19,6 +23,7 @@ const pda = (seeds: (string | PublicKey)[], program = PROGRAM_ID) =>
   PublicKey.findProgramAddressSync(seeds.map((s) => (typeof s === "string" ? Buffer.from(s) : s.toBuffer())), program)[0];
 export const duelAddress = (host: PublicKey, session: PublicKey) => pda(["duel", host, session]);
 export const profileAddress = (player: PublicKey) => pda(["profile", player]);
+export const playerAddress = (player: PublicKey) => pda(["player", player]);
 const TREASURY = pda(["treasury"]);
 const VRF_IDENTITY = pda(["identity"]);
 
@@ -28,14 +33,19 @@ export const DISCRIMINATORS = {
   claim_timeout: [130, 234, 45, 53, 120, 90, 86, 178],
   create_duel: [49, 28, 93, 11, 75, 242, 69, 165],
   delegate_duel: [126, 33, 7, 30, 154, 115, 199, 100],
+  earn_ticket: [45, 155, 206, 58, 22, 163, 201, 240],
   finish_duel: [181, 31, 60, 158, 38, 75, 188, 200],
   forfeit: [80, 154, 237, 158, 244, 198, 154, 9],
   join_duel: [7, 247, 76, 103, 101, 139, 254, 61],
+  open_pack: [75, 203, 144, 65, 63, 253, 103, 85],
   ping: [173, 0, 94, 236, 73, 133, 225, 153],
   play_turn: [116, 200, 44, 67, 23, 228, 209, 99],
+  retry_pack: [55, 140, 230, 5, 137, 5, 152, 113],
   retry_roll: [57, 206, 183, 220, 79, 56, 227, 191],
+  save_deck: [60, 123, 78, 73, 68, 233, 192, 56],
   settle: [175, 42, 185, 87, 144, 131, 102, 212],
   Duel: [126, 229, 210, 60, 177, 135, 124, 224],
+  Player: [205, 222, 112, 7, 165, 155, 206, 218],
   Profile: [184, 101, 165, 188, 95, 63, 127, 188],
 } as Record<string, number[]>;
 
@@ -45,11 +55,16 @@ const readonly = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false,
 const build = (name: string, keys: AccountMeta[], ...data: (Uint8Array | number[])[]) =>
   new TransactionInstruction({ programId: PROGRAM_ID, keys, data: Buffer.concat([DISCRIMINATORS[name], ...data].map((d) => Buffer.from(d))) });
 
+/** The player's cards, or the program's own address, which is how Anchor marks an optional account as left out. */
+const cardsOf = (player: PublicKey, use: boolean) => readonly(use ? playerAddress(player) : PROGRAM_ID);
+
+/** `rival`: the only player who may join. `cards`: the player has a card account, so their saved deck is used. */
+export type MatchOptions = { rival?: PublicKey; cards?: boolean };
 /** Solana: open a lobby and hand it to a rollup. One transaction, signed by the host's wallet. */
-export function openDuel(host: PublicKey, session: PublicKey, deck: number, validator: PublicKey): TransactionInstruction[] {
+export function openDuel(host: PublicKey, session: PublicKey, deck: number, validator: PublicKey, { rival = PublicKey.default, cards = false }: MatchOptions = {}): TransactionInstruction[] {
   const duel = duelAddress(host, session);
   return [
-    build("create_duel", [signer(host, true), writable(duel), writable(profileAddress(host)), writable(TREASURY), readonly(SystemProgram.programId)], session.toBytes(), [deck]),
+    build("create_duel", [signer(host, true), writable(duel), writable(profileAddress(host)), writable(TREASURY), cardsOf(host, cards), readonly(SystemProgram.programId)], session.toBytes(), [deck], rival.toBytes()),
     build("delegate_duel", [
       signer(host, true),
       writable(pda(["buffer", duel])),
@@ -65,7 +80,8 @@ export function openDuel(host: PublicKey, session: PublicKey, deck: number, vali
 }
 
 const play = (name: string, player: PublicKey, duel: PublicKey, ...data: (Uint8Array | number[])[]) => build(name, [signer(player), writable(duel)], ...data);
-export const joinDuel = (guest: PublicKey, duel: PublicKey, session: PublicKey, deck: number) => play("join_duel", guest, duel, session.toBytes(), [deck]);
+export const joinDuel = (guest: PublicKey, duel: PublicKey, session: PublicKey, deck: number, cards = false) =>
+  build("join_duel", [signer(guest), writable(duel), cardsOf(guest, cards)], session.toBytes(), [deck]);
 export const ping = (player: PublicKey, duel: PublicKey) => play("ping", player, duel);
 export const forfeit = (player: PublicKey, duel: PublicKey) => play("forfeit", player, duel);
 export const claimTimeout = (player: PublicKey, duel: PublicKey) => play("claim_timeout", player, duel);
@@ -83,6 +99,18 @@ export const finishDuel = (payer: PublicKey, duel: PublicKey) =>
 export const settleDuel = (duel: PublicKey, host: PublicKey, guest: PublicKey) =>
   build("settle", [writable(duel), writable(host), writable(profileAddress(host)), writable(profileAddress(guest)), writable(TREASURY), readonly(SystemProgram.programId)]);
 
+const cardKeys = (player: PublicKey) => [signer(player, true), writable(playerAddress(player)), readonly(SystemProgram.programId)];
+/** Solana: claim the Pack Ticket of a free arcade play. */
+export const earnTicket = (player: PublicKey) => build("earn_ticket", cardKeys(player));
+/** Solana: save the 8 cards, and the picture on each, of one deck type. */
+export const saveDeck = (player: PublicKey, deck: number, cards: number[], art: number[]) => build("save_deck", cardKeys(player), [deck], cards, art);
+
+const packKeys = (player: PublicKey) =>
+  [signer(player, true), writable(playerAddress(player)), writable(PACK_QUEUE), readonly(VRF_IDENTITY), readonly(VRF_PROGRAM_ID), readonly(SYSVAR_SLOT_HASHES_PUBKEY), readonly(SystemProgram.programId)];
+/** Solana: open a pack with a Pack Ticket. It is filled a moment later, when its random number arrives. */
+export const openPack = (player: PublicKey) => build("open_pack", packKeys(player));
+export const retryPack = (player: PublicKey) => build("retry_pack", packKeys(player));
+
 class Reader {
   private at = 8;
   private view: DataView;
@@ -92,6 +120,8 @@ class Reader {
   u16 = () => { const v = this.view.getUint16(this.at, true); this.at += 2; return v; };
   u32 = () => { const v = this.view.getUint32(this.at, true); this.at += 4; return v; };
   i64 = () => { const v = Number(this.view.getBigInt64(this.at, true)); this.at += 8; return v; };
+  bits = (bytes: number) => { const on: number[] = []; for (let i = 0; i < bytes; i++) { const b = this.u8(); for (let k = 0; k < 8; k++) if (b >> k & 1) on.push(i * 8 + k); } return on; };
+  bytes = (n: number) => Array.from({ length: n }, this.u8);
   key = () => { const v = new PublicKey(this.data.subarray(this.at, this.at + 32)); this.at += 32; return v; };
   list = <T>(item: () => T): T[] => Array.from({ length: this.u32() }, item);
 }
@@ -117,8 +147,8 @@ export function decodeDuel(data: Uint8Array): RollupDuel {
   const winner = r.u8(), mover = r.u8(), turn = r.u16();
   const card = (): DuelCard => ({ id: r.u8(), hp: r.u16(), max_hp: r.u16(), energy: r.u8(), atk_bonus: r.u8(), crit_bonus: r.u16(), widen: r.u8(), halved: r.bool(), used: r.bool(), shield_cd: r.u8() });
   const side = (): DuelSide => {
-    const deck = r.u8(), points = r.u8(), faints = r.u8(), turns = r.u8();
-    return { active: card(), bench: r.list(card), hand: r.list(r.u8), points, faints, turns, lineup: Array.from({ length: 8 }, (_, i) => deck * 8 + i), art: Array(8).fill(0), tier: deck };
+    const deck = r.u8(), lineup = r.bytes(8), art = r.bytes(8), points = r.u8(), faints = r.u8(), turns = r.u8();
+    return { active: card(), bench: r.list(card), hand: r.list(r.u8), points, faints, turns, lineup, art, tier: deck };
   };
   const sides: [DuelSide, DuelSide] = [side(), side()];
   const log = r.list((): DuelLog => {
@@ -135,11 +165,35 @@ export function decodeProfile(data: Uint8Array): Profile {
   return { player: r.key(), rating: r.u32(), wins: r.u32(), losses: r.u32(), draws: r.u32() };
 }
 
+/** A player's cards, tickets and saved decks. */
+export type PlayerCards = {
+  creatures: number[]; pictures: number[]; opened: number;
+  lastPack: { pictures: number[]; creature: number };
+  tickets: number; freeDay: number; freeToday: number;
+  /** A pack is paid for and waits for its random number, since this time (unix seconds). */
+  opening: boolean; openingSince: number;
+  /** One for each deck type. Undefined = still the starter deck. */
+  decks: ({ cards: number[]; art: number[] } | undefined)[];
+};
+export function decodePlayer(data: Uint8Array): PlayerCards {
+  if (!isAccount(data, "Player")) throw new Error("not a player account");
+  const r = new Reader(data);
+  r.key();
+  const creatures = r.bits(4), pictures = r.bits(16), opened = r.u32();
+  const lastPack = { pictures: r.bytes(5), creature: r.u8() };
+  const tickets = r.u32(), freeDay = r.u32(), freeToday = r.u8(), opening = r.bool(), openingSince = r.i64();
+  r.u32(); // nonce
+  const decks = [0, 1, 2].map(() => { const d = { cards: r.bytes(8), art: r.bytes(8) }; return d.cards.some((c) => c) ? d : undefined; });
+  return { creatures, pictures, opened, lastPack, tickets, freeDay, freeToday, opening, openingSince, decks };
+}
+
 const REFUSALS = [
   "You are not a player in this duel.", "It isn’t your turn yet.", "That duel has moved on. Refreshing…", "The last attack is still landing.",
   "That roll was replaced by a newer one.", "Too early for that.", "Unknown deck.", "That lobby is yours. Wait for another player to join it.",
   "The other player left that lobby.", "A turn has to end with an attack.", "Energy is already attached this turn.", "You already retreated this turn.",
   "There is no card in that bench slot.", "Not enough Energy to attack.", "Retreat costs 1 Energy.",
+  "That lobby is for another player.", "A deck is 8 different cards.", "You have not unlocked that creature yet.", "You have not unlocked that picture yet.",
+  "Each picture can be used once per deck.", "You need a Pack Ticket. Play Stacker in the arcade first.", "Today’s 3 free tickets are used. Come back tomorrow.", "Your last pack is still opening.",
 ];
 /** A failed transaction in plain words. */
 export function explain(e: unknown): string {
@@ -148,6 +202,6 @@ export function explain(e: unknown): string {
   const code = hex ? parseInt(hex[1], 16) : dec ? Number(dec[1]) : NaN;
   if (REFUSALS[code - 6000]) return REFUSALS[code - 6000];
   if (/reject|denied|cancel|closed/i.test(s)) return "You closed the wallet, so nothing was sent.";
-  if (/insufficient (lamports|funds)|debit an account|0x1\b/i.test(s)) return "Your wallet needs about 0.02 devnet SOL to open a match. Get some free at faucet.solana.com.";
+  if (/insufficient (lamports|funds)|debit an account|0x1\b/i.test(s)) return "Your wallet needs about 0.02 devnet SOL for that. Get some free at faucet.solana.com.";
   return s.slice(0, 200);
 }
