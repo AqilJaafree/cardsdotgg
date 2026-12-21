@@ -1,8 +1,12 @@
 # Cardsdotgg on Solana
 
-Real-time card duels on Solana devnet, played on a MagicBlock Ephemeral Rollup (ER). It has its own program, wallet and page (`/solana`). The NEAR game is separate and unchanged.
+Real-time card duels on Solana devnet, played on a MagicBlock Ephemeral Rollup (ER). It has its own program, wallet and pages. The NEAR game is separate.
 
-**The idea:** Solana holds what must last (ratings). The rollup runs what must be fast (the lobby and the match). A player approves once, then plays.
+**Pages:** the same screens and steps as the NEAR game, under `/solana`: menu and practice, `play`, `arena` (friends), `arcade`, `packs`, `market`, `collection`, `decks`, `decks/build` and `leaderboard`. The wallet is asked for on the first screen that needs one.
+
+**Shared screens:** `app/lib/game/chain.tsx` lists what those screens need from a blockchain. `components/near/NearChain.tsx` and `components/solana/SolanaChain.tsx` each provide it.
+
+**The idea:** Solana holds what must last (ratings, cards, tickets and decks). The rollup runs what must be fast (the lobby and the match). A player approves once, then plays.
 
 ## Flow
 
@@ -35,21 +39,36 @@ sequenceDiagram
 
 | Step | NEAR version | Solana version |
 | --- | --- | --- |
-| Before the first match | Claim test coins, deposit, get a deck | Nothing. Pick one of three starter decks |
-| Finding a match | Join and create are separate, approved steps | One **Play** button: joins a waiting lobby or opens one |
+| Before the first match | Claim test coins, deposit, get a deck | Nothing. Pick one of three starter decks, or change its cards |
+| Finding a match | Join and create are separate, approved steps | One button: joins a waiting lobby or opens one |
 | Quick play | A second approval that adds a key to the account | Built in. The session key is set in the same approval as the match |
 | Each turn | A NEAR transaction, then a poll every 5 s | One rollup transaction, then a pushed update |
 | Turn timer | 300 s | 60 s |
 | End of match | Player clicks to claim | Settles by itself |
 | Cost to the guest | Network fees | Nothing. The guest can hold 0 SOL |
 
-Not in this version: stakes, yield, custom decks, packs, picture perks and the arcade. Ratings are separate from the NEAR ones.
+Ratings, cards and tickets are separate from the NEAR ones. Not in this version:
+
+- **Coins, bets, yield and swaps.** There is no test token or yield source here.
+- **The White Flare season, Season Tickets and the Claw.** Those are 23 real cards, each already issued once on NEAR. Issuing them here too would give two people a claim to one card.
+- **Buying graded cards in the app.** The market links to the seller's page.
+
+## Cards, tickets and packs
+
+The same rules as NEAR. Each arcade play gives a Pack Ticket, up to 3 per UTC day. A pack holds 5 pictures (2 common, 2 uncommon, 1 rare) and 1 creature. Unlocked rare pictures add 5% HP and uncommon ones 2%, once per deck.
+
+`open_pack` spends the ticket and asks the VRF oracle for a random number. The oracle then calls `fill_pack`, usually a second or two later. If it never does, `retry_pack` asks again after 15 s without another ticket.
+
+A lobby or join copies the player's saved deck into the duel, so changing a deck never affects a match in progress. A friend challenge is a lobby that only one address can join.
 
 ## Which chain runs what
 
 | Instruction | Runs on | Signed by | Purpose |
 | --- | --- | --- | --- |
 | `create_duel`, `delegate_duel` | Solana, one transaction | Host wallet | Open a lobby and hand it to the nearest rollup |
+| `earn_ticket`, `save_deck` | Solana | Player wallet | Claim a free ticket, save a custom deck |
+| `open_pack`, `retry_pack` | Solana | Player wallet | Spend a ticket and ask for the random number |
+| `fill_pack` | Solana | VRF oracle only | Put the cards in the pack |
 | `ping` | Rollup | Host session key | Show that the host is still there |
 | `join_duel` | Rollup | Guest wallet | Take the seat and register a session key |
 | `play_turn` | Rollup | Session key | Send a whole turn and ask for the roll |
@@ -64,13 +83,14 @@ Not in this version: stakes, yield, custom decks, packs, picture perks and the a
 | --- | --- | --- | --- |
 | `Duel` | `duel`, host, host session key | Rollup during the match | Players, session keys, the whole game, the move log |
 | `Profile` | `profile`, player | Solana, never delegated | Rating, wins, losses, draws |
+| `Player` | `player`, player | Solana, never delegated | Unlocked cards, tickets, saved decks |
 | Treasury | `treasury` | Solana | The host's deposit for a new guest's profile |
 
 One match writes one account, so matches never wait for each other. Profiles stay on Solana, so a player's rating is never locked inside a match.
 
 ## Performance choices
 
-- **Nearest region.** The page times each public rollup while the player picks a deck, and opens the lobby on the fastest.
+- **Nearest region.** The page times each public rollup as the battle screen opens, and opens the lobby on the fastest.
 - **One round trip per move.** The blockhash is fetched ahead of time and the socket stays open, so nothing is fetched before sending.
 - **Push, not polling.** Both screens follow the duel account. A read every few seconds only runs if the socket goes quiet.
 - **One transaction per turn.** Energy, retreat and attack travel together.
@@ -80,19 +100,19 @@ One match writes one account, so matches never wait for each other. Profiles sta
 
 ### Measured
 
-One full match of 17 turns on devnet, played from Southeast Asia on the Singapore rollup, 22 December 2026. "Local" is the same client against MagicBlock's validator and VRF oracle on one machine, so it leaves out network distance.
+One full match of 19 turns on devnet, played from Southeast Asia on the Singapore rollup, 22 December 2026. "Local" is the same client against MagicBlock's validator and VRF oracle on one machine, so it leaves out network distance.
 
 | Step | Devnet | Local |
 | --- | --- | --- |
-| Open a lobby (Solana) | 1,050 ms | 157–530 ms |
-| Lobby reaches the rollup | 120 ms | about 10 ms |
-| Join a match, with 0 SOL | 163 ms | 22–69 ms |
-| Move accepted (median) | 66 ms | 11–13 ms |
-| Attack resolved on both screens, random number included (median) | 88 ms | 49–71 ms |
-| Slowest attack | 129 ms | 243 ms |
-| Settled on Solana, no signature | 1,313 ms | not measured |
+| Open a lobby (Solana) | 890 ms | 157–530 ms |
+| Lobby reaches the rollup | 135 ms | about 10 ms |
+| Join a match, with 0 SOL | 273 ms | 22–69 ms |
+| Move accepted (median) | 71 ms | 11–13 ms |
+| Attack resolved on both screens, random number included (median) | 92 ms | 49–71 ms |
+| Slowest attack | 108 ms | 243 ms |
+| Settled on Solana, no signature | 1,317 ms | not measured |
 
-The host spent 0.004 SOL, most of it to create both players' profiles. The guest spent nothing.
+The host spent 0.0035 SOL, most of it to create both players' profiles. The guest spent nothing.
 
 | Instruction | Compute units |
 | --- | --- |
@@ -110,7 +130,7 @@ Run `pnpm e2e:rollup` in `app/` to measure it again.
 - **Only the VRF program can deliver a roll**, and each roll carries a number, so an old one cannot replace a newer one.
 - **A session key can only play its own duel.** It is stored in that duel, holds no money and is useless afterwards.
 - **`settle` is safe to leave open.** Its result comes only from the duel account, which only this program can write, and the duel closes, so it works once.
-- **Same rules as NEAR.** 180 recorded games (3,466 turns) give identical results in both engines.
+- **Same rules as NEAR.** 270 recorded games, 90 of them with custom decks, give identical results in both engines.
 
 ## When something goes wrong
 
@@ -127,7 +147,8 @@ Run `pnpm e2e:rollup` in `app/` to measure it again.
 
 - If the host leaves a lobby without cancelling, their rent stays in it until they cancel it.
 - Players with two wallets can play themselves to raise a rating. Do not attach prizes to ratings without a check for this.
-- Only decks that ship with the program can be played.
+- The arcade game runs in the browser, so the program cannot check that it was played. The daily limit is what holds tickets back, and a player can use more wallets.
+- After an upgrade, a rollup can run the old program for a few minutes. Matches opened there fail until it catches up.
 
 ## Versions
 
@@ -153,4 +174,4 @@ pnpm e2e:rollup           # a real match on devnet, with timings
 pnpm dev                  # then open /solana
 ```
 
-`app/` settings, all optional: `NEXT_PUBLIC_SOLANA_RPC`, `NEXT_PUBLIC_MAGICBLOCK_ROUTER`. For a local rollup, build with `--features localnet` and set `NEXT_PUBLIC_VRF_QUEUE` to the test queue. Never deploy that build: the test queue's key is public.
+`app/` settings, all optional: `NEXT_PUBLIC_SOLANA_RPC`, `NEXT_PUBLIC_MAGICBLOCK_ROUTER`. For a local rollup, build with `--features localnet` and set `NEXT_PUBLIC_VRF_QUEUE` and `NEXT_PUBLIC_PACK_QUEUE` to the test queues. Never deploy that build: the test queue's key is public.
