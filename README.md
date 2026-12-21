@@ -341,6 +341,10 @@ flowchart TB
 
 Contract changes are made so existing state keeps loading: new data goes in new storage maps, and older records are still read and converted.
 
+### Solana version
+
+A separate Solana devnet version of the duel lives in [`solana/`](solana/ARCHITECTURE.md) and at `/solana` in the app. Matches run on a MagicBlock Ephemeral Rollup: one wallet approval, then free moves with no pop-ups. It does not use the NEAR contracts.
+
 ## Live contracts (NEAR testnet)
 
 | Contract | Account |
