@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import OnlineBattle, { type LocalGame } from "./OnlineBattle";
+import DuelScreen, { type DuelGame } from "./DuelScreen";
 import { A, type MatchJson } from "@/lib/contracts";
 import type { DeckCardsJson, DuelJson, Move } from "@/lib/game/duel";
 import { computerTurn, concede, newDuel, play as applyMove, starterSetup, type Setup } from "@/lib/game/duelEngine";
@@ -60,8 +60,11 @@ export default function PracticeBattle({ tier, onExit }: { tier: number; onExit:
   }
   const scheduleComputer = (ms: number) => { clearTimeout(timer.current); timer.current = setTimeout(computerMove, ms); };
 
-  const local: LocalGame | undefined = game && {
-    duel: game,
+  const again = () => { clearTimeout(timer.current); ref.current = undefined; setGame(undefined); setRound((r) => r + 1); };
+  const local: DuelGame | undefined = game && {
+    duel: game, practice: true,
+    labels: { mode: "Practice", opponent: "Computer opponent", win: "Nicely played. Nothing was staked." },
+    result: { primary: <button className="ob-primary" onClick={again}>Play again</button>, secondary: <button className="ob-play" onClick={onExit}>Menu</button> },
     play(moves: Move[]) {
       let d = ref.current!;
       for (const m of moves) {
@@ -75,9 +78,8 @@ export default function PracticeBattle({ tier, onExit }: { tier: number; onExit:
     },
     forfeit() { clearTimeout(timer.current); set(concede(ref.current!, 0)); },
     onStart() { if (ref.current?.mover === 1) scheduleComputer(900); },
-    onExit,
   };
 
   if (!game || !local) return <div className="arena-page game-fullscreen game-menu"><p className="duel-loading">Getting your deck ready…</p></div>;
-  return <OnlineBattle key={round} match={PRACTICE_MATCH} me="you" local={local} onLeave={() => { clearTimeout(timer.current); ref.current = undefined; setGame(undefined); setRound((r) => r + 1); }} />;
+  return <DuelScreen key={round} match={PRACTICE_MATCH} me="you" game={local} />;
 }

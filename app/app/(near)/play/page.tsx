@@ -6,6 +6,7 @@ import { TxButton } from "@/components/TxButton";
 import { A, TIERS, type MatchJson } from "@/lib/contracts";
 import { useDecks } from "@/lib/useDecks";
 import OnlineBattle from "@/components/game/OnlineBattle";
+import { QuickPlaySetting } from "@/components/game/QuickPlay";
 import { SettingsSheet } from "@/components/game/SettingsSheet";
 import { useBlockHeight, useView } from "@/lib/useView";
 import { useWallet } from "@/lib/wallet";
@@ -130,7 +131,7 @@ function QuickMatch() {
         </span>
       </header>
       <section className="qm-card">{body}</section>
-      {settingsOpen && <SettingsSheet onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsSheet onClose={() => setSettingsOpen(false)} quickPlay={<QuickPlaySetting />} />}
       <p className="qm-foot">Online · NEAR testnet</p>
     </div>
   );
