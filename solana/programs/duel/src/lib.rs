@@ -16,17 +16,20 @@ use ephemeral_rollups_sdk::{
 };
 
 pub mod cards;
+pub mod collection;
 pub mod elo;
 pub mod engine;
 pub mod state;
 
-use engine::{Game, Refusal, DECKS, DRAW, NONE};
+use collection::Player;
+use engine::{Game, Lineup, Refusal, DECKS, DRAW, NONE};
 use state::*;
 
 declare_id!("GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs");
 
 pub const DUEL_SEED: &[u8] = b"duel";
 pub const PROFILE_SEED: &[u8] = b"profile";
+pub const PLAYER_SEED: &[u8] = b"player";
 pub const TREASURY_SEED: &[u8] = b"treasury";
 
 /// The mover loses after this much silence. Moves take well under a second, so this is thinking time.
@@ -42,6 +45,11 @@ pub const ORACLE_SECS: i64 = 180;
 const VRF_QUEUE: Pubkey = consts::DEFAULT_EPHEMERAL_QUEUE;
 #[cfg(feature = "localnet")]
 const VRF_QUEUE: Pubkey = consts::DEFAULT_EPHEMERAL_TEST_QUEUE;
+/// Packs are opened on Solana, which has its own queue.
+#[cfg(not(feature = "localnet"))]
+const PACK_QUEUE: Pubkey = consts::DEFAULT_QUEUE;
+#[cfg(feature = "localnet")]
+const PACK_QUEUE: Pubkey = consts::DEFAULT_TEST_QUEUE;
 const PROGRAM_IDENTITY: Pubkey = program_identity_pubkey(&crate::ID);
 
 #[ephemeral]
@@ -49,10 +57,13 @@ const PROGRAM_IDENTITY: Pubkey = program_identity_pubkey(&crate::ID);
 pub mod duel {
     use super::*;
 
-    /// Solana. Open a lobby. Sent in one transaction with `delegate_duel`.
-    pub fn create_duel(ctx: Context<CreateDuel>, session: Pubkey, deck: u8) -> Result<()> {
+    /// Solana. Open a lobby, for anyone or for one `rival` (all zero = anyone). Sent in one transaction with
+    /// `delegate_duel`.
+    pub fn create_duel(ctx: Context<CreateDuel>, session: Pubkey, deck: u8, rival: Pubkey) -> Result<()> {
         require!(deck < DECKS, DuelError::BadDeck);
         let host = ctx.accounts.host.key();
+        require!(rival != host, DuelError::OwnDuel);
+        let lineup = lineup(&ctx.accounts.host_player, deck);
         let profile = &mut ctx.accounts.host_profile;
         if profile.player == Pubkey::default() {
             profile.player = host;
@@ -74,11 +85,11 @@ pub mod duel {
             last_move_at: Clock::get()?.unix_timestamp,
             host,
             host_session: session,
-            guest: Pubkey::default(),
+            guest: rival,
             guest_session: Pubkey::default(),
             deposit,
             // The guest's side is a placeholder until they join.
-            game: Game::new(deck, deck),
+            game: Game::new(lineup, lineup),
         });
         Ok(())
     }
@@ -103,19 +114,23 @@ pub mod duel {
     }
 
     /// Rollup. Take the open seat and start. The guest's wallet signs once and pays nothing.
-    pub fn join_duel(ctx: Context<Play>, session: Pubkey, deck: u8) -> Result<()> {
+    pub fn join_duel(ctx: Context<JoinDuel>, session: Pubkey, deck: u8) -> Result<()> {
         require!(deck < DECKS, DuelError::BadDeck);
         let guest = ctx.accounts.player.key();
+        let lineup = lineup(&ctx.accounts.guest_player, deck);
         let duel = &mut ctx.accounts.duel;
         require!(duel.status == OPEN, DuelError::WrongStatus);
         require!(guest != duel.host, DuelError::OwnDuel);
+        require!(duel.guest == Pubkey::default() || duel.guest == guest, DuelError::NotInvited);
         let now = Clock::get()?.unix_timestamp;
         require!(now - duel.last_move_at <= LOBBY_SECS, DuelError::HostLeft);
         duel.status = PLAYING;
         duel.guest = guest;
         duel.guest_session = session;
         duel.last_move_at = now;
-        duel.game = Game::new(duel.game.sides[0].deck, deck);
+        let s = &duel.game.sides[0];
+        let host = Lineup { deck: s.deck, cards: s.cards, art: s.art };
+        duel.game = Game::new(host, lineup);
         Ok(())
     }
 
@@ -266,6 +281,48 @@ pub mod duel {
         }
         Ok(())
     }
+
+    /// Solana. A free arcade play: one Pack Ticket, up to three a day. Opens the player's card account the first time.
+    /// The app reports the play, as on NEAR; the daily limit is what protects the packs.
+    pub fn earn_ticket(ctx: Context<Cards>) -> Result<()> {
+        let cards = &mut ctx.accounts.cards;
+        cards.player = ctx.accounts.player.key();
+        cards.earn_ticket(Clock::get()?.unix_timestamp)
+    }
+
+    /// Solana. Save the 8 cards of one deck type. Every card must be a starter one or unlocked.
+    pub fn save_deck(ctx: Context<Cards>, deck: u8, cards: [u8; 8], art: [u8; 8]) -> Result<()> {
+        require!(deck < DECKS, DuelError::BadDeck);
+        let account = &mut ctx.accounts.cards;
+        account.player = ctx.accounts.player.key();
+        account.save_deck(deck, cards, art)
+    }
+
+    /// Solana. Spend a Pack Ticket and ask for the random number that fills the pack.
+    pub fn open_pack(ctx: Context<OpenPack>) -> Result<()> {
+        let cards = &mut ctx.accounts.cards;
+        require!(!cards.opening, DuelError::PackOpening);
+        require!(cards.tickets > 0, DuelError::NoTicket);
+        cards.tickets -= 1;
+        cards.opening = true;
+        ctx.accounts.request_pack()
+    }
+
+    /// Solana. Ask again if the pack's random number is overdue. The ticket is already spent.
+    pub fn retry_pack(ctx: Context<OpenPack>) -> Result<()> {
+        let cards = &ctx.accounts.cards;
+        require!(cards.opening, DuelError::WrongStatus);
+        require!(Clock::get()?.unix_timestamp - cards.opening_since >= RETRY_SECS, DuelError::TooEarly);
+        ctx.accounts.request_pack()
+    }
+
+    /// Solana. Called only by the VRF program with the random number for the pack that is waiting.
+    pub fn fill_pack(ctx: Context<FillPack>, randomness: [u8; 32], nonce: u32) -> Result<()> {
+        let cards = &mut ctx.accounts.cards;
+        require!(cards.opening && cards.nonce == nonce, DuelError::StaleRoll);
+        cards.receive_pack(&randomness);
+        Ok(())
+    }
 }
 
 impl Profile {
@@ -277,6 +334,11 @@ impl Profile {
             _ => self.draws += 1,
         }
     }
+}
+
+/// The player's saved deck of this type, or the starter deck.
+fn lineup(player: &Option<Box<Account<Player>>>, deck: u8) -> Lineup {
+    player.as_ref().map_or(Lineup::starter(deck), |p| p.lineup(deck))
 }
 
 fn profile_address(player: &Pubkey) -> Pubkey {
@@ -317,6 +379,30 @@ impl<'info> PlayTurn<'info> {
     }
 }
 
+impl<'info> OpenPack<'info> {
+    fn request_pack(&mut self) -> Result<()> {
+        self.cards.nonce += 1;
+        self.cards.opening_since = Clock::get()?.unix_timestamp;
+        let nonce = self.cards.nonce.to_le_bytes();
+        let mut caller_seed = self.cards.key().to_bytes();
+        caller_seed[..4].copy_from_slice(&nonce);
+        let ix = create_request_high_priority_scoped_randomness_ix_const(
+            RequestRandomnessParams {
+                payer: self.player.key(),
+                oracle_queue: self.oracle_queue.key(),
+                callback_program_id: crate::ID,
+                callback_discriminator: crate::instruction::FillPack::DISCRIMINATOR.to_vec(),
+                accounts_metas: Some(vec![SerializableAccountMeta { pubkey: self.cards.key(), is_signer: false, is_writable: true }]),
+                caller_seed,
+                callback_args: Some(nonce.to_vec()),
+            },
+            PROGRAM_IDENTITY,
+        );
+        self.invoke_signed_vrf(&self.player.to_account_info(), &ix)?;
+        Ok(())
+    }
+}
+
 #[derive(Accounts)]
 #[instruction(session: Pubkey)]
 pub struct CreateDuel<'info> {
@@ -329,6 +415,9 @@ pub struct CreateDuel<'info> {
     /// CHECK: a system-owned address that only holds guest profile deposits.
     #[account(mut, seeds = [TREASURY_SEED], bump)]
     pub treasury: UncheckedAccount<'info>,
+    /// The host's cards, only needed to play a custom deck.
+    #[account(seeds = [PLAYER_SEED, host.key().as_ref()], bump)]
+    pub host_player: Option<Box<Account<'info, Player>>>,
     pub system_program: Program<'info, System>,
 }
 
@@ -350,6 +439,44 @@ pub struct Play<'info> {
     pub player: Signer<'info>,
     #[account(mut)]
     pub duel: Box<Account<'info, Duel>>,
+}
+
+#[derive(Accounts)]
+pub struct JoinDuel<'info> {
+    pub player: Signer<'info>,
+    #[account(mut)]
+    pub duel: Box<Account<'info, Duel>>,
+    /// The guest's cards, only needed to play a custom deck. The rollup reads them from Solana.
+    #[account(seeds = [PLAYER_SEED, player.key().as_ref()], bump)]
+    pub guest_player: Option<Box<Account<'info, Player>>>,
+}
+
+#[derive(Accounts)]
+pub struct Cards<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(init_if_needed, payer = player, space = 8 + Player::INIT_SPACE, seeds = [PLAYER_SEED, player.key().as_ref()], bump)]
+    pub cards: Box<Account<'info, Player>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[vrf]
+#[derive(Accounts)]
+pub struct OpenPack<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [PLAYER_SEED, player.key().as_ref()], bump)]
+    pub cards: Box<Account<'info, Player>>,
+    /// CHECK: pinned to the production Solana queue. Test queues can be forged.
+    #[account(mut, address = PACK_QUEUE)]
+    pub oracle_queue: UncheckedAccount<'info>,
+}
+
+#[vrf_callback]
+#[derive(Accounts)]
+pub struct FillPack<'info> {
+    #[account(mut)]
+    pub cards: Box<Account<'info, Player>>,
 }
 
 #[vrf]
@@ -433,6 +560,22 @@ pub enum DuelError {
     NotEnoughEnergy,
     #[msg("Retreat costs 1 Energy")]
     NoRetreatEnergy,
+    #[msg("This lobby is for another player")]
+    NotInvited,
+    #[msg("A deck is 8 different cards")]
+    BadCards,
+    #[msg("That creature is not unlocked")]
+    LockedCreature,
+    #[msg("That picture is not unlocked")]
+    LockedPicture,
+    #[msg("Each picture can be used once per deck")]
+    RepeatedPicture,
+    #[msg("You need a Pack Ticket")]
+    NoTicket,
+    #[msg("Today's free tickets are used up")]
+    NoFreeTickets,
+    #[msg("Your last pack is still opening")]
+    PackOpening,
 }
 
 impl From<Refusal> for DuelError {

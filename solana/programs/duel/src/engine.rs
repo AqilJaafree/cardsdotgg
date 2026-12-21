@@ -7,7 +7,7 @@
 //! - Rolls read the 32 random bytes directly instead of hashing for each roll.
 //! - A duel lasts at most `MAX_TURNS`, so the full move log always fits in the account. Most points wins.
 //! - A speed tie goes to the host, who picked a deck without seeing the guest's.
-use crate::cards::CARDS;
+use crate::{cards::CARDS, collection::perk};
 use anchor_lang::prelude::*;
 
 pub const WIN_POINTS: u8 = 3;
@@ -56,6 +56,21 @@ const COMET: u8 = 21;
 const MANTIS: u8 = 22;
 const HYDRA: u8 = 23;
 
+/// The deck a player brings: 8 creatures in play order and the picture each one wears (0 = its own).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lineup {
+    pub deck: u8,
+    pub cards: [u8; 8],
+    pub art: [u8; 8],
+}
+
+impl Lineup {
+    /// Card ids `deck * 8 .. deck * 8 + 8`.
+    pub fn starter(deck: u8) -> Lineup {
+        Lineup { deck, cards: std::array::from_fn(|i| deck * 8 + i as u8), art: [0; 8] }
+    }
+}
+
 #[derive(AnchorSerialize, AnchorDeserialize, InitSpace, Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: u8,
@@ -72,8 +87,8 @@ pub struct Card {
 }
 
 impl Card {
-    fn new(id: u8) -> Card {
-        let max_hp = CARDS[id as usize].hp as u16 * 50;
+    fn new(id: u8, perk: u8) -> Card {
+        let max_hp = (CARDS[id as usize].hp as u32 * 50 * (100 + perk as u32) / 100) as u16;
         Card { id, hp: max_hp, max_hp, energy: 0, atk_bonus: 0, crit_bonus: 0, widen: 0, halved: false, used: false, shield_cd: 0 }
     }
 
@@ -95,8 +110,10 @@ impl Card {
 
 #[derive(AnchorSerialize, AnchorDeserialize, InitSpace, Clone, Debug, PartialEq)]
 pub struct Side {
-    /// Which of the three decks this side plays. Card ids are `deck * 8 .. deck * 8 + 8`, in play order.
+    /// Which of the three deck types this side plays. Sets the crit chance.
     pub deck: u8,
+    pub cards: [u8; 8],
+    pub art: [u8; 8],
     pub points: u8,
     pub faints: u8,
     pub turns: u8,
@@ -108,17 +125,25 @@ pub struct Side {
 }
 
 impl Side {
-    pub fn new(deck: u8) -> Side {
-        let first = deck * 8;
+    pub fn new(l: Lineup) -> Side {
+        let card = |i: usize| Card::new(l.cards[i], perk(l.art[i]));
         Side {
-            deck,
+            deck: l.deck,
+            cards: l.cards,
+            art: l.art,
             points: 0,
             faints: 0,
             turns: 0,
-            active: Card::new(first),
-            bench: (first + 1..first + 4).map(Card::new).collect(),
-            hand: (first + 4..first + 8).collect(),
+            active: card(0),
+            bench: (1..4).map(card).collect(),
+            hand: l.cards[4..].to_vec(),
         }
+    }
+
+    /// A card leaving the hand, with the perk of the picture it wears.
+    fn enter(&self, id: u8) -> Card {
+        let slot = self.cards.iter().position(|c| *c == id).unwrap_or(0);
+        Card::new(id, perk(self.art[slot]))
     }
 }
 
@@ -198,8 +223,8 @@ fn crit(deck: u8) -> (u32, u32) {
 }
 
 impl Game {
-    pub fn new(host_deck: u8, guest_deck: u8) -> Game {
-        let sides = [Side::new(host_deck), Side::new(guest_deck)];
+    pub fn new(host: Lineup, guest: Lineup) -> Game {
+        let sides = [Side::new(host), Side::new(guest)];
         let speed = |me: usize| {
             let (mine, theirs) = (sides[me].active.id, sides[1 - me].active.id);
             let own = CARDS[mine as usize].spd;
@@ -424,10 +449,14 @@ impl Game {
         s.faints += 1;
         let out_of_cards = s.bench.is_empty() && s.hand.is_empty();
         if !out_of_cards {
-            s.active = if s.bench.is_empty() { Card::new(s.hand.remove(0)) } else { s.bench.remove(0) };
+            s.active = if s.bench.is_empty() { {
+                let id = s.hand.remove(0);
+                s.enter(id)
+            } } else { s.bench.remove(0) };
             if !s.hand.is_empty() {
                 let next = s.hand.remove(0);
-                s.bench.push(Card::new(next));
+                let card = s.enter(next);
+                s.bench.push(card);
             }
         }
         let won = |i: usize| self.sides[i].points >= WIN_POINTS;
@@ -483,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_turn_must_end_with_a_legal_attack() {
-        let refuse = |moves: &[[u8; 2]]| Game::new(0, 1).begin_turn(moves).unwrap_err();
+        let refuse = |moves: &[[u8; 2]]| Game::new(Lineup::starter(0), Lineup::starter(1)).begin_turn(moves).unwrap_err();
         assert_eq!(refuse(&[]), Refusal::BadMove);
         assert_eq!(refuse(&[[ATTACH, 0]]), Refusal::BadMove);
         assert_eq!(refuse(&[[ATTACK, 0]]), Refusal::NotEnoughEnergy);
@@ -492,13 +521,13 @@ mod tests {
         assert_eq!(refuse(&[[RETREAT, 0], [ATTACK, 0]]), Refusal::NoRetreatEnergy);
         assert_eq!(refuse(&[[ATTACH, 0], [RETREAT, 3], [ATTACK, 0]]), Refusal::BadBench);
         assert_eq!(refuse(&[[ATTACK, 0], [ATTACK, 0]]), Refusal::BadMove);
-        assert_eq!(Game::new(0, 1).begin_turn(&[[ATTACH, 0], [ATTACK, 0]]), Ok(false));
+        assert_eq!(Game::new(Lineup::starter(0), Lineup::starter(1)).begin_turn(&[[ATTACH, 0], [ATTACK, 0]]), Ok(false));
     }
 
     #[test]
     fn the_host_wins_a_speed_tie() {
         for deck in 0..DECKS {
-            assert_eq!(Game::new(deck, deck).mover, 0);
+            assert_eq!(Game::new(Lineup::starter(deck), Lineup::starter(deck)).mover, 0);
         }
     }
 
@@ -508,7 +537,7 @@ mod tests {
         let mut state = 7u64;
         let (mut longest, mut capped) = (0, 0);
         for n in 0..9000u32 {
-            let mut g = Game::new((n % 3) as u8, (n / 3 % 3) as u8);
+            let mut g = Game::new(Lineup::starter((n % 3) as u8), Lineup::starter((n / 3 % 3) as u8));
             while g.winner == NONE {
                 let mut random = [0u8; 32];
                 for b in random.iter_mut() {

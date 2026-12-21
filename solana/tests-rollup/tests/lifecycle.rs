@@ -1,7 +1,7 @@
 //! The whole match on both ledgers in one process: create and delegate on Solana, play on the rollup with VRF
 //! callbacks, then settle back on Solana. Loads the compiled program, so run `anchor build --ignore-keys` first.
 use anchor_lang::{prelude::Pubkey, AccountDeserialize, InstructionData, ToAccountMetas};
-use duel::{accounts as acc, engine::*, instruction as ix, state::*, DuelError, DUEL_SEED, LOBBY_SECS, ORACLE_SECS, PROFILE_SEED, RETRY_SECS, TREASURY_SEED, TURN_SECS};
+use duel::{accounts as acc, collection::Player, engine::*, instruction as ix, state::*, DuelError, DUEL_SEED, PLAYER_SEED, LOBBY_SECS, ORACLE_SECS, PROFILE_SEED, RETRY_SECS, TREASURY_SEED, TURN_SECS};
 use ephemeral_rollups_sdk::{consts::*, pda::*, vrf::consts::*};
 use magicsvm::{MagicSVM, TransactionTarget, TransactionTarget::*};
 use solana_address::Address;
@@ -27,6 +27,9 @@ fn pda(seeds: &[&[u8]]) -> Pubkey {
 }
 fn profile_of(p: Pubkey) -> Pubkey {
     pda(&[PROFILE_SEED, p.as_ref()])
+}
+fn player_of(p: Pubkey) -> Pubkey {
+    pda(&[PLAYER_SEED, p.as_ref()])
 }
 fn call(data: impl InstructionData, accounts: impl ToAccountMetas) -> Instruction {
     let accounts = accounts.to_account_metas(None).into_iter();
@@ -65,11 +68,15 @@ impl World {
     }
 
     fn open(&mut self, deck: u8) {
+        self.open_for(deck, Pubkey::default(), false);
+    }
+
+    fn open_for(&mut self, deck: u8, rival: Pubkey, custom: bool) {
         let host = key(&self.host);
         let session = key(&self.host_session);
         let create = call(
-            ix::CreateDuel { session, deck },
-            acc::CreateDuel { host, duel: self.duel, host_profile: profile_of(host), treasury: pda(&[TREASURY_SEED]), system_program: SYSTEM },
+            ix::CreateDuel { session, deck, rival },
+            acc::CreateDuel { host, duel: self.duel, host_profile: profile_of(host), treasury: pda(&[TREASURY_SEED]), host_player: custom.then(|| player_of(host)), system_program: SYSTEM },
         );
         let validator = Pubkey::new_from_array(self.svm.validator_identity().to_bytes());
         let delegate = call(
@@ -95,9 +102,36 @@ impl World {
         call(data, acc::Play { player: key(player), duel: self.duel })
     }
 
+    fn join_ix(&self, guest: &Keypair, deck: u8, custom: bool) -> Instruction {
+        let accounts = acc::JoinDuel { player: key(guest), duel: self.duel, guest_player: custom.then(|| player_of(key(guest))) };
+        call(ix::JoinDuel { session: key(&self.guest_session), deck }, accounts)
+    }
+
+    fn cards(&self, p: &Keypair) -> Player {
+        Player::try_deserialize(&mut &self.svm.get_account_for(Base, &addr(player_of(key(p)))).unwrap().data[..]).unwrap()
+    }
+
+    fn cards_call(&mut self, p: &Keypair, data: impl InstructionData) -> Result<u64, String> {
+        let i = call(data, acc::Cards { player: key(p), cards: player_of(key(p)), system_program: SYSTEM });
+        self.send(Base, &[p], &[i])
+    }
+
+    fn pack_call(&mut self, p: &Keypair, data: impl InstructionData) -> Result<u64, String> {
+        let accounts = acc::OpenPack {
+            player: key(p),
+            cards: player_of(key(p)),
+            oracle_queue: DEFAULT_QUEUE,
+            program_identity: pda(&[b"identity"]),
+            vrf_program: VRF_PROGRAM_ID,
+            slot_hashes: SLOT_HASHES,
+            system_program: SYSTEM,
+        };
+        self.send(Base, &[p], &[call(data, accounts)])
+    }
+
     fn join(&mut self, deck: u8) -> Result<u64, String> {
         let guest = self.guest.insecure_clone();
-        let i = self.play_ix(&guest, ix::JoinDuel { session: key(&self.guest_session), deck });
+        let i = self.join_ix(&guest, deck, false);
         self.send(Ephemeral, &[&guest], &[i])
     }
 
@@ -251,7 +285,7 @@ fn only_the_right_player_can_act() {
     let mut w = World::new();
     w.open(0);
     let (host, session, stranger) = (w.host.insecure_clone(), w.host_session.insecure_clone(), Keypair::new());
-    let join_own = w.play_ix(&host, ix::JoinDuel { session: key(&stranger), deck: 0 });
+    let join_own = w.join_ix(&host, 0, false);
     is(w.send(Ephemeral, &[&host], &[join_own]), DuelError::OwnDuel);
     is(w.turn(&session, vec![[ATTACH, 0], [ATTACK, 0]]), DuelError::WrongStatus);
     is(w.join(3), DuelError::BadDeck);
@@ -348,4 +382,108 @@ fn settle_cannot_be_abused() {
     let again = w.settle_ix(host, key(&w.guest));
     assert!(w.send(Base, &[&stranger], &[again]).is_err());
     assert_eq!(w.profile(host).wins, 1);
+}
+
+#[test]
+fn a_friend_lobby_is_only_for_that_friend() {
+    let mut w = World::new();
+    let friend = Keypair::new();
+    w.open_for(0, key(&friend), false);
+    is(w.join(1), DuelError::NotInvited);
+    // The invited player has no say in the lobby before joining.
+    is(w.simple(&friend, ix::CancelDuel {}), DuelError::NotAPlayer);
+    w.guest = friend;
+    w.join(1).unwrap();
+    assert_eq!((w.state().status, w.state().guest), (PLAYING, key(&w.guest)));
+
+    let mut w = World::new();
+    let friend = Keypair::new();
+    w.open_for(0, key(&friend), false);
+    let s = w.host_session.insecure_clone();
+    w.simple(&s, ix::CancelDuel {}).unwrap();
+    w.finish(&s).unwrap();
+    w.assert_settled();
+}
+
+#[test]
+fn tickets_open_packs() {
+    let mut w = World::new();
+    let p = w.host.insecure_clone();
+    assert!(w.pack_call(&p, ix::OpenPack {}).is_err(), "no card account yet");
+    println!("first ticket: {} CU", w.cards_call(&p, ix::EarnTicket {}).unwrap());
+    w.cards_call(&p, ix::EarnTicket {}).unwrap();
+    w.cards_call(&p, ix::EarnTicket {}).unwrap();
+    is(w.cards_call(&p, ix::EarnTicket {}), DuelError::NoFreeTickets);
+    w.later(86_400);
+    w.cards_call(&p, ix::EarnTicket {}).unwrap();
+    for n in 1..=4 {
+        let before = w.lamports(key(&p));
+        let cu = w.pack_call(&p, ix::OpenPack {}).unwrap();
+        is(w.pack_call(&p, ix::OpenPack {}), DuelError::PackOpening);
+        let rolls = w.roll();
+        assert!(rolls.len() == 1 && rolls[0].is_ok(), "{rolls:?}");
+        let c = w.cards(&p);
+        assert_eq!((c.opened, c.tickets, c.opening), (n, 4 - n, false));
+        assert!(c.last_pictures.iter().all(|x| c.pictures >> x & 1 == 1) && c.creatures >> c.last_creature & 1 == 1);
+        println!("pack {n}: {:?} creature {}, {cu} + {} CU, {} lamports", c.last_pictures, c.last_creature, rolls[0].clone().unwrap(), before - w.lamports(key(&p)));
+    }
+    is(w.pack_call(&p, ix::OpenPack {}), DuelError::NoTicket);
+}
+
+#[test]
+fn a_pack_can_be_retried_but_not_forged_or_filled_twice() {
+    let mut w = World::new();
+    let p = w.host.insecure_clone();
+    w.cards_call(&p, ix::EarnTicket {}).unwrap();
+    is(w.pack_call(&p, ix::RetryPack {}), DuelError::WrongStatus);
+    w.pack_call(&p, ix::OpenPack {}).unwrap();
+    let real = Pubkey::new_from_array(scoped_vrf_identity_const(&duel::ID).0);
+    for fake in [real, key(&p)] {
+        let mut i = call(ix::FillPack { randomness: [0; 32], nonce: 1 }, acc::FillPack { vrf_program_identity: fake, cards: player_of(key(&p)) });
+        i.accounts[0].is_signer = fake != real;
+        assert!(w.send(Base, &[&p], &[i]).is_err());
+    }
+    is(w.pack_call(&p, ix::RetryPack {}), DuelError::TooEarly);
+    w.later(RETRY_SECS);
+    w.pack_call(&p, ix::RetryPack {}).unwrap();
+    let rolls = w.roll();
+    assert_eq!((rolls.len(), rolls.iter().filter(|r| r.is_ok()).count()), (2, 1), "{rolls:?}");
+    assert_eq!((w.cards(&p).opened, w.cards(&p).tickets), (1, 0));
+}
+
+#[test]
+fn both_players_can_bring_a_custom_deck() {
+    let mut w = World::new();
+    let (h, g) = (w.host.insecure_clone(), w.guest.insecure_clone());
+    w.svm.airdrop(&g.pubkey(), SOL).unwrap(); // saving a deck happens on Solana and costs rent
+    let mine = [7, 6, 5, 4, 3, 2, 1, 0];
+    is(w.cards_call(&h, ix::SaveDeck { deck: 0, cards: [23, 6, 5, 4, 3, 2, 1, 0], art: [0; 8] }), DuelError::LockedCreature);
+    w.cards_call(&h, ix::SaveDeck { deck: 0, cards: mine, art: [44, 0, 0, 0, 0, 0, 0, 0] }).unwrap();
+    // The guest unlocks something, then wears it for more HP.
+    w.cards_call(&g, ix::EarnTicket {}).unwrap();
+    w.pack_call(&g, ix::OpenPack {}).unwrap();
+    assert!(w.roll()[0].is_ok());
+    let c = w.cards(&g);
+    let pic = c.last_pictures[2..].iter().copied().find(|p| duel::collection::perk(*p) > 0);
+    let theirs = [15, 14, 13, 12, 11, 10, 9, 8];
+    w.cards_call(&g, ix::SaveDeck { deck: 1, cards: theirs, art: [pic.unwrap_or(0), 0, 0, 0, 0, 0, 0, 0] }).unwrap();
+
+    w.open_for(0, Pubkey::default(), true);
+    // Somebody else's cards cannot be used.
+    let mut stolen = w.join_ix(&g, 1, true);
+    stolen.accounts[2].pubkey = addr(player_of(key(&h)));
+    assert!(w.send(Ephemeral, &[&g], &[stolen]).is_err());
+    let join = w.join_ix(&g, 1, true);
+    println!("custom join: {} CU", w.send(Ephemeral, &[&g], &[join]).unwrap());
+    let s = w.state().game.sides;
+    assert_eq!((s[0].cards, s[0].art[0], s[0].active.id), (mine, 44, 7));
+    assert_eq!((s[1].cards, s[1].deck, s[1].active.id), (theirs, 1, 15));
+    let base = duel::cards::CARDS[15].hp as u32 * 50;
+    assert_eq!(s[1].active.max_hp as u32, base * (100 + duel::collection::perk(pic.unwrap_or(0)) as u32) / 100);
+    let mover = w.mover();
+    println!("custom turn: {} CU", w.turn(&mover, vec![[ATTACH, 0], [ATTACK, 0]]).unwrap());
+    assert!(w.roll()[0].is_ok());
+    w.simple(&mover, ix::Forfeit {}).unwrap();
+    w.finish(&mover).unwrap();
+    w.assert_settled();
 }

@@ -26,7 +26,6 @@ const [programData] = PublicKey.findProgramAddressSync([program.publicKey.toBuff
 const existing = await connection.getAccountInfo(programData);
 const owner = existing && new PublicKey(existing.data.subarray(13, 45));
 if (owner && !owner.equals(wallet.publicKey)) throw new Error(`Only ${owner.toBase58()} can upgrade this program.`);
-if (existing && existing.data.length - 45 < elf.length) throw new Error("The new build is larger than the deployed one. Extend the program first.");
 const key = (pubkey, isWritable = false, isSigner = false) => ({ pubkey, isWritable, isSigner });
 const loader = (tag, keys, ...rest) => new TransactionInstruction({ programId: LOADER, keys, data: Buffer.concat([u32(tag), ...rest]) });
 const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
@@ -59,6 +58,18 @@ for (let round = 1; ; round++) {
     await new Promise((r) => setTimeout(r, 250));
   }
   await new Promise((r) => setTimeout(r, 3000));
+}
+
+// Make room first if the new build is larger than the deployed one.
+const extra = existing ? elf.length - (existing.data.length - 45) : 0;
+if (extra > 0) {
+  console.log(`Extending the program by ${extra} bytes`);
+  await sendAndConfirmTransaction(connection, new Transaction().add(
+    loader(6, [key(programData, true), key(program.publicKey, true), key(SystemProgram.programId), key(wallet.publicKey, true, true)], u32(extra)),
+  ), [wallet]);
+  // A program cannot be extended and upgraded in the same slot.
+  const slot = await connection.getSlot();
+  while ((await connection.getSlot()) <= slot + 1) await new Promise((r) => setTimeout(r, 400));
 }
 
 const sysvars = [key(SYSVAR_RENT_PUBKEY), key(SYSVAR_CLOCK_PUBKEY)];

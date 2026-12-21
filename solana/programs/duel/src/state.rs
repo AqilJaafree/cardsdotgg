@@ -22,6 +22,7 @@ pub struct Duel {
     pub host: Pubkey,
     /// Throwaway browser key that may play this duel for the host, and nothing else.
     pub host_session: Pubkey,
+    /// While the lobby is open: the only player who may join, or all zero for anyone.
     pub guest: Pubkey,
     pub guest_session: Pubkey,
     /// Lamports the host left in the treasury to open the guest's profile. Returned if it is not needed.
