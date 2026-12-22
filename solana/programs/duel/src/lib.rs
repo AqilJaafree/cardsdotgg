@@ -19,10 +19,12 @@ pub mod cards;
 pub mod collection;
 pub mod elo;
 pub mod engine;
+pub mod season;
 pub mod state;
 
 use collection::Player;
 use engine::{Game, Lineup, Refusal, DECKS, DRAW, NONE};
+use season::{Pass, Redemption, Season, NO_CARD, TOTAL};
 use state::*;
 
 declare_id!("GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs");
@@ -31,6 +33,11 @@ pub const DUEL_SEED: &[u8] = b"duel";
 pub const PROFILE_SEED: &[u8] = b"profile";
 pub const PLAYER_SEED: &[u8] = b"player";
 pub const TREASURY_SEED: &[u8] = b"treasury";
+pub const SEASON_SEED: &[u8] = b"season";
+pub const COLLECTION_SEED: &[u8] = b"collection";
+pub const CARD_SEED: &[u8] = b"card";
+pub const PASS_SEED: &[u8] = b"pass";
+pub const REDEEM_SEED: &[u8] = b"redeem";
 
 /// The mover loses after this much silence. Moves take well under a second, so this is thinking time.
 pub const TURN_SECS: i64 = 60;
@@ -323,6 +330,91 @@ pub mod duel {
         cards.receive_pack(&randomness);
         Ok(())
     }
+
+    /// Solana. Open the season and its NFT collection. Only the wallet that can upgrade this program.
+    pub fn start_season(ctx: Context<StartSeason>, start: i64, end: i64, name: String, uri: String) -> Result<()> {
+        let a = &ctx.accounts;
+        season::create_collection(&a.collection, &a.season.to_account_info(), &a.authority, &a.system_program, &name, &uri, &[&[COLLECTION_SEED, &[ctx.bumps.collection]]])?;
+        ctx.accounts.season.set_inner(Season { authority: ctx.accounts.authority.key(), start, end, minted: 0, pulled: 0, redeemed: 0 });
+        Ok(())
+    }
+
+    /// Solana. Change when season packs can be opened.
+    pub fn set_season_window(ctx: Context<SeasonAdmin>, start: i64, end: i64) -> Result<()> {
+        (ctx.accounts.season.start, ctx.accounts.season.end) = (start, end);
+        Ok(())
+    }
+
+    /// Solana. Turn one physical card into its NFT, held by the season. The address comes from the card's number, so it
+    /// can only ever be minted once.
+    pub fn mint_card(ctx: Context<MintCard>, id: u8, name: String, uri: String) -> Result<()> {
+        require!(id < TOTAL, DuelError::NoSuchCard);
+        ctx.accounts.season.minted |= 1 << id;
+        let a = &ctx.accounts;
+        let seeds: &[&[&[u8]]] = &[&[CARD_SEED, &[id], &[ctx.bumps.card]], &[SEASON_SEED, &[ctx.bumps.season]]];
+        season::create_card(&a.card, &a.collection, &a.season.to_account_info(), &a.authority, &a.system_program, &name, &uri, seeds)
+    }
+
+    /// Solana. A Claw play: one Season Ticket a day. The app reports the result, as on NEAR; it only sets the odds.
+    pub fn play_claw(ctx: Context<PlayClaw>, won: bool) -> Result<()> {
+        let pass = &mut ctx.accounts.pass;
+        if pass.player == Pubkey::default() {
+            pass.player = ctx.accounts.player.key();
+            pass.card = NO_CARD;
+        }
+        pass.play_claw(won, Clock::get()?.unix_timestamp)
+    }
+
+    /// Solana. Spend a Season Ticket and ask for the random number that picks the card.
+    pub fn open_season_pack(ctx: Context<OpenSeasonPack>) -> Result<()> {
+        let (season, pass) = (&ctx.accounts.season, &mut ctx.accounts.pass);
+        require!(season.is_open(Clock::get()?.unix_timestamp), DuelError::SeasonClosed);
+        require!(season.stock() != 0, DuelError::SoldOut);
+        require!(!pass.opening, DuelError::PackOpening);
+        require!(pass.card == NO_CARD, DuelError::CollectFirst);
+        pass.take_ticket()?;
+        pass.opening = true;
+        ctx.accounts.request_card()
+    }
+
+    /// Solana. Ask again if the random number is overdue. The ticket is already spent.
+    pub fn retry_season_pack(ctx: Context<OpenSeasonPack>) -> Result<()> {
+        let pass = &ctx.accounts.pass;
+        require!(pass.opening, DuelError::WrongStatus);
+        require!(Clock::get()?.unix_timestamp - pass.opening_since >= RETRY_SECS, DuelError::TooEarly);
+        ctx.accounts.request_card()
+    }
+
+    /// Solana. Called only by the VRF program. Reserves a card for the player, or returns the ticket if none is left.
+    pub fn fill_season_pack(ctx: Context<FillSeasonPack>, randomness: [u8; 32], nonce: u32) -> Result<()> {
+        let pass = &mut ctx.accounts.pass;
+        require!(pass.opening && pass.nonce == nonce, DuelError::StaleRoll);
+        pass.opening = false;
+        match ctx.accounts.season.draw(pass.lucky, &randomness) {
+            Some(id) => pass.card = id,
+            None => {
+                let lucky = pass.lucky;
+                pass.give_back(lucky);
+            }
+        }
+        Ok(())
+    }
+
+    /// Solana. Move the reserved card from the season to the player's wallet.
+    pub fn collect_card(ctx: Context<CollectCard>) -> Result<()> {
+        ctx.accounts.pass.card = NO_CARD;
+        let a = &ctx.accounts;
+        season::transfer_card(&a.card, &a.collection, &a.season.to_account_info(), &a.player, &a.system_program, &[&[SEASON_SEED, &[ctx.bumps.season]]])
+    }
+
+    /// Solana. Burn a card's NFT for the physical card, and record who it is owed to.
+    pub fn redeem_card(ctx: Context<RedeemCard>, id: u8) -> Result<()> {
+        ctx.accounts.season.redeemed |= 1 << id;
+        ctx.accounts.redemption.set_inner(Redemption { player: ctx.accounts.player.key(), at: Clock::get()?.unix_timestamp, card: id });
+        let a = &ctx.accounts;
+        // Core refuses this unless the signer owns the card.
+        season::burn_card(&a.card, &a.collection, &a.player, &a.system_program)
+    }
 }
 
 impl Profile {
@@ -355,25 +447,31 @@ fn open_guest_profile<'info>(treasury: &UncheckedAccount<'info>, profile: &Accou
     Ok(())
 }
 
+/// Ask the VRF oracle for a number, to be delivered to `callback` with `nonce` and `accounts` (the first one is the
+/// account that waits for it).
+fn random_number_ix(payer: Pubkey, oracle_queue: Pubkey, callback: &[u8], accounts: &[Pubkey], nonce: u32) -> anchor_lang::solana_program::instruction::Instruction {
+    let nonce = nonce.to_le_bytes();
+    let mut caller_seed = accounts[0].to_bytes();
+    caller_seed[..4].copy_from_slice(&nonce);
+    create_request_high_priority_scoped_randomness_ix_const(
+        RequestRandomnessParams {
+            payer,
+            oracle_queue,
+            callback_program_id: crate::ID,
+            callback_discriminator: callback.to_vec(),
+            accounts_metas: Some(accounts.iter().map(|k| SerializableAccountMeta { pubkey: *k, is_signer: false, is_writable: true }).collect()),
+            caller_seed,
+            callback_args: Some(nonce.to_vec()),
+        },
+        PROGRAM_IDENTITY,
+    )
+}
+
 impl<'info> PlayTurn<'info> {
     fn request_roll(&mut self, now: i64) -> Result<()> {
         self.duel.nonce += 1;
         self.duel.pending_since = now;
-        let nonce = self.duel.nonce.to_le_bytes();
-        let mut caller_seed = self.duel.key().to_bytes();
-        caller_seed[..4].copy_from_slice(&nonce);
-        let ix = create_request_high_priority_scoped_randomness_ix_const(
-            RequestRandomnessParams {
-                payer: self.player.key(),
-                oracle_queue: self.oracle_queue.key(),
-                callback_program_id: crate::ID,
-                callback_discriminator: crate::instruction::ResolveTurn::DISCRIMINATOR.to_vec(),
-                accounts_metas: Some(vec![SerializableAccountMeta { pubkey: self.duel.key(), is_signer: false, is_writable: true }]),
-                caller_seed,
-                callback_args: Some(nonce.to_vec()),
-            },
-            PROGRAM_IDENTITY,
-        );
+        let ix = random_number_ix(self.player.key(), self.oracle_queue.key(), crate::instruction::ResolveTurn::DISCRIMINATOR, &[self.duel.key()], self.duel.nonce);
         self.invoke_signed_vrf(&self.player.to_account_info(), &ix)?;
         Ok(())
     }
@@ -383,21 +481,17 @@ impl<'info> OpenPack<'info> {
     fn request_pack(&mut self) -> Result<()> {
         self.cards.nonce += 1;
         self.cards.opening_since = Clock::get()?.unix_timestamp;
-        let nonce = self.cards.nonce.to_le_bytes();
-        let mut caller_seed = self.cards.key().to_bytes();
-        caller_seed[..4].copy_from_slice(&nonce);
-        let ix = create_request_high_priority_scoped_randomness_ix_const(
-            RequestRandomnessParams {
-                payer: self.player.key(),
-                oracle_queue: self.oracle_queue.key(),
-                callback_program_id: crate::ID,
-                callback_discriminator: crate::instruction::FillPack::DISCRIMINATOR.to_vec(),
-                accounts_metas: Some(vec![SerializableAccountMeta { pubkey: self.cards.key(), is_signer: false, is_writable: true }]),
-                caller_seed,
-                callback_args: Some(nonce.to_vec()),
-            },
-            PROGRAM_IDENTITY,
-        );
+        let ix = random_number_ix(self.player.key(), self.oracle_queue.key(), crate::instruction::FillPack::DISCRIMINATOR, &[self.cards.key()], self.cards.nonce);
+        self.invoke_signed_vrf(&self.player.to_account_info(), &ix)?;
+        Ok(())
+    }
+}
+
+impl<'info> OpenSeasonPack<'info> {
+    fn request_card(&mut self) -> Result<()> {
+        self.pass.nonce += 1;
+        self.pass.opening_since = Clock::get()?.unix_timestamp;
+        let ix = random_number_ix(self.player.key(), self.oracle_queue.key(), crate::instruction::FillSeasonPack::DISCRIMINATOR, &[self.pass.key(), self.season.key()], self.pass.nonce);
         self.invoke_signed_vrf(&self.player.to_account_info(), &ix)?;
         Ok(())
     }
@@ -477,6 +571,124 @@ pub struct OpenPack<'info> {
 pub struct FillPack<'info> {
     #[account(mut)]
     pub cards: Box<Account<'info, Player>>,
+}
+
+#[derive(Accounts)]
+pub struct StartSeason<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(init, payer = authority, space = 8 + Season::INIT_SPACE, seeds = [SEASON_SEED], bump)]
+    pub season: Box<Account<'info, Season>>,
+    /// CHECK: created here by Metaplex Core.
+    #[account(mut, seeds = [COLLECTION_SEED], bump)]
+    pub collection: UncheckedAccount<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::Duel>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ DuelError::NotTheOwner)]
+    pub program_data: Box<Account<'info, ProgramData>>,
+    /// CHECK: Metaplex Core.
+    #[account(address = season::CORE)]
+    pub core_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct SeasonAdmin<'info> {
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [SEASON_SEED], bump, has_one = authority @ DuelError::NotTheOwner)]
+    pub season: Box<Account<'info, Season>>,
+}
+
+#[derive(Accounts)]
+#[instruction(id: u8)]
+pub struct MintCard<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [SEASON_SEED], bump, has_one = authority @ DuelError::NotTheOwner)]
+    pub season: Box<Account<'info, Season>>,
+    /// CHECK: pinned by seeds.
+    #[account(mut, seeds = [COLLECTION_SEED], bump)]
+    pub collection: UncheckedAccount<'info>,
+    /// CHECK: created here by Metaplex Core, which refuses an address that was used before.
+    #[account(mut, seeds = [CARD_SEED, &[id]], bump)]
+    pub card: UncheckedAccount<'info>,
+    /// CHECK: Metaplex Core.
+    #[account(address = season::CORE)]
+    pub core_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct PlayClaw<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(init_if_needed, payer = player, space = 8 + Pass::INIT_SPACE, seeds = [PASS_SEED, player.key().as_ref()], bump)]
+    pub pass: Box<Account<'info, Pass>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[vrf]
+#[derive(Accounts)]
+pub struct OpenSeasonPack<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [PASS_SEED, player.key().as_ref()], bump)]
+    pub pass: Box<Account<'info, Pass>>,
+    #[account(seeds = [SEASON_SEED], bump)]
+    pub season: Box<Account<'info, Season>>,
+    /// CHECK: pinned to the production Solana queue. Test queues can be forged.
+    #[account(mut, address = PACK_QUEUE)]
+    pub oracle_queue: UncheckedAccount<'info>,
+}
+
+#[vrf_callback]
+#[derive(Accounts)]
+pub struct FillSeasonPack<'info> {
+    #[account(mut)]
+    pub pass: Box<Account<'info, Pass>>,
+    #[account(mut, seeds = [SEASON_SEED], bump)]
+    pub season: Box<Account<'info, Season>>,
+}
+
+#[derive(Accounts)]
+pub struct CollectCard<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [PASS_SEED, player.key().as_ref()], bump, constraint = pass.card != NO_CARD @ DuelError::NoSuchCard)]
+    pub pass: Box<Account<'info, Pass>>,
+    #[account(seeds = [SEASON_SEED], bump)]
+    pub season: Box<Account<'info, Season>>,
+    /// CHECK: pinned by seeds.
+    #[account(seeds = [COLLECTION_SEED], bump)]
+    pub collection: UncheckedAccount<'info>,
+    /// CHECK: the reserved card, pinned by seeds.
+    #[account(mut, seeds = [CARD_SEED, &[pass.card]], bump)]
+    pub card: UncheckedAccount<'info>,
+    /// CHECK: Metaplex Core.
+    #[account(address = season::CORE)]
+    pub core_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(id: u8)]
+pub struct RedeemCard<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [SEASON_SEED], bump)]
+    pub season: Box<Account<'info, Season>>,
+    #[account(init, payer = player, space = 8 + Redemption::INIT_SPACE, seeds = [REDEEM_SEED, &[id]], bump)]
+    pub redemption: Box<Account<'info, Redemption>>,
+    /// CHECK: pinned by seeds.
+    #[account(mut, seeds = [COLLECTION_SEED], bump)]
+    pub collection: UncheckedAccount<'info>,
+    /// CHECK: pinned by seeds. Core checks who owns it.
+    #[account(mut, seeds = [CARD_SEED, &[id]], bump)]
+    pub card: UncheckedAccount<'info>,
+    /// CHECK: Metaplex Core.
+    #[account(address = season::CORE)]
+    pub core_program: UncheckedAccount<'info>,
+    pub system_program: Program<'info, System>,
 }
 
 #[vrf]
@@ -576,6 +788,18 @@ pub enum DuelError {
     NoFreeTickets,
     #[msg("Your last pack is still opening")]
     PackOpening,
+    #[msg("Only the owner of the program can do that")]
+    NotTheOwner,
+    #[msg("There is no such card")]
+    NoSuchCard,
+    #[msg("The season is not open")]
+    SeasonClosed,
+    #[msg("Every card of the season has been pulled")]
+    SoldOut,
+    #[msg("Collect your last card first")]
+    CollectFirst,
+    #[msg("You need a Season Ticket")]
+    NoSeasonTicket,
 }
 
 impl From<Refusal> for DuelError {
