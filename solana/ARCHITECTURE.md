@@ -2,11 +2,11 @@
 
 Real-time card duels on Solana devnet, played on a MagicBlock Ephemeral Rollup (ER). It has its own program, wallet and pages. The NEAR game is separate.
 
-**Pages:** the same screens and steps as the NEAR game, under `/solana`: menu and practice, `play`, `arena` (friends), `arcade`, `packs`, `market`, `collection`, `decks`, `decks/build` and `leaderboard`. The wallet is asked for on the first screen that needs one.
+**Pages:** the same screens and steps as the NEAR game, under `/solana`: menu and practice, `play`, `arena` (friends), `arcade`, `packs`, `market`, `collection`, `deposit` (get coins), `decks`, `decks/build`, `withdraw` (cash out) and `leaderboard`. The wallet is asked for on the first screen that needs one.
 
 **Shared screens:** `app/lib/game/chain.tsx` lists what those screens need from a blockchain. `components/near/NearChain.tsx` and `components/solana/SolanaChain.tsx` each provide it.
 
-**The idea:** Solana holds what must last (ratings, cards, tickets and decks). The rollup runs what must be fast (the lobby and the match). A player approves once, then plays.
+**The idea:** Solana holds what must last (ratings, cards, tickets, decks and coins). The rollup runs what must be fast (the lobby and the match). A player approves once, then plays.
 
 ## Flow
 
@@ -49,7 +49,8 @@ sequenceDiagram
 
 Ratings, cards and tickets are separate from the NEAR ones. Not in this version:
 
-- **Coins, bets, yield and swaps.** There is no test token or yield source here.
+- **Bets and swaps.** Matches change ratings only. Yield decks earn, but their rewards are not staked in matches.
+- **A second coin.** NEAR takes tUSD and tNEAR. Here there is only tUSD.
 - **Buying graded cards in the app.** The market links to the seller's page.
 
 ## Cards, tickets and packs
@@ -60,6 +61,29 @@ The same rules as NEAR. Each arcade play gives a Pack Ticket, up to 3 per UTC da
 
 A lobby or join copies the player's saved deck into the duel, so changing a deck never affects a match in progress. A friend challenge is a lobby that only one address can join.
 
+## Yield decks
+
+Put test coins in, get a deck that earns, cash out at any time. The limits are the same as on NEAR: 1,000 free tUSD per wallet every 24 hours, at least 10 tUSD in a deck, up to 5 decks, and no rate above 50% a year.
+
+1. **Coins.** `claim_coins` mints tUSD, a normal SPL token that only this program can mint.
+2. **Deposit.** `open_yield_deck` moves tUSD into the vault's pot and notes the deck type.
+3. **Earn.** Rewards are simple interest at the type's rate, counted by the second. A rate change only affects the time after it.
+4. **Collect or cash out.** `collect_yield` pays the rewards to the wallet. `cash_out` returns the deposit too, and the rent.
+
+**Where the rates come from.** `app/scripts/yield.ts` (the keeper) reads one [Meteora](https://www.meteora.ag) DLMM pool per deck type from its mainnet API and writes the rate to devnet.
+
+| Deck | Meteora pool | Read on 22 December 2026 |
+| --- | --- | --- |
+| Guardian | [USDC-USDT](https://app.meteora.ag/dlmm/ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq) | 1.70% |
+| Balanced | [SOL-USDC](https://app.meteora.ag/dlmm/BVRbyLjjfSBcoyiYFuxbgKYnWuiFaF9CSXEa5vdSZ9Hh) | 34.21% |
+| Degen | [HYPE-SOL](https://app.meteora.ag/dlmm/81GpCm4d13y8TozYtThabuSCLQN2o3bbrvDogXFPn8sA) | 68.22%, capped at 50% |
+
+- **Method:** last 24 hours of fees x 365 / TVL. It is the whole pool's rate, not what one position earned, and it ignores impermanent loss. Meteora's own `apr` field is the rate for a single day.
+- **Only the rate is real.** Deposits stay in this program and are not put into Meteora. Rewards are test tUSD from a reserve the owner fills.
+- **Not a live feed.** Rates change when someone runs `pnpm yield:rates`. Between runs, decks keep earning at the last rate.
+- **Bad readings.** The keeper refuses a reply for the wrong pool or tokens, a blacklisted pool, or one under $50,000. The program moves each rate by at most 2 points per update, unless the owner forces it.
+- **Deposits are kept apart from rewards.** If the reserve runs dry, rewards stop but deposits can still be cashed out.
+
 ## White Flare: real cards as NFTs
 
 All 23 physical cards are minted on Solana, including the ones already pulled on NEAR testnet. **The Solana NFT is the claim to the physical card.** A NEAR testnet token for the same card no longer is. The NEAR season is a separate contract and keeps running until its owner closes it.
@@ -67,7 +91,7 @@ All 23 physical cards are minted on Solana, including the ones already pulled on
 Each card is one [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core) NFT, so it shows up in wallets and can be sent or sold like any other.
 
 1. **Setup, once.** `start_season` creates the NFT collection and `mint_card` mints each card into the season's vault. Only the wallet that can upgrade the program may do this. A card's address comes from its number, so it can never be minted twice, not even after it is burned.
-2. **Ticket.** The Claw is free here, once per UTC day, because there is no coin. A won play has 75% odds of a rare card and a lost one 25%.
+2. **Ticket.** The Claw is free here, once per UTC day, unlike the 2 tUSD on NEAR. A won play has 75% odds of a rare card and a lost one 25%.
 3. **Pack.** `open_season_pack` spends the ticket and asks for a random number. `fill_season_pack` reserves one card from what is left. If the last card went to someone else first, the ticket comes back.
 4. **Collect.** `collect_card` moves the NFT to the player's wallet. It is a second approval, because the card is not known when the pack is opened. A card that is not collected yet stays reserved.
 5. **Redeem.** `redeem_card` burns the NFT and writes a `Redemption` account naming who is owed the physical card. Shipping is not built.
@@ -82,6 +106,9 @@ These are devnet test tokens. Before real claims on mainnet, this needs a limit 
 | `earn_ticket`, `save_deck` | Solana | Player wallet | Claim a free ticket, save a custom deck |
 | `open_pack`, `retry_pack` | Solana | Player wallet | Spend a ticket and ask for the random number |
 | `fill_pack` | Solana | VRF oracle only | Put the cards in the pack |
+| `claim_coins`, `open_yield_deck`, `collect_yield`, `cash_out` | Solana | Player wallet | Get coins, earn, and take them back |
+| `set_rates` | Solana | Keeper or program owner | Update the yearly rates |
+| `open_vault`, `fund_reserve`, `set_keeper` | Solana | Program owner | Set up the vault |
 | `start_season`, `mint_card`, `set_season_window` | Solana | Program owner | Set up the White Flare season |
 | `play_claw`, `open_season_pack`, `retry_season_pack` | Solana | Player wallet | Get and spend a Season Ticket |
 | `fill_season_pack` | Solana | VRF oracle only | Reserve a random card |
@@ -105,6 +132,10 @@ These are devnet test tokens. Before real claims on mainnet, this needs a limit 
 | `Pass` | `pass`, player | Solana | Season Tickets and the card waiting to be collected |
 | Card, collection | `card`, number / `collection` | Solana, owned by Metaplex Core | The NFTs |
 | `Redemption` | `redeem`, number | Solana | Who is owed a physical card |
+| `Vault` | `vault` | Solana | Rates, reserve and total deposits. Can mint tUSD and owns the pot |
+| tUSD, pot | `tusd` / `pot` | Solana, owned by the token program | The coin, and every coin deposited or in reserve |
+| `YieldDeck` | `yield`, player, slot 0–4 | Solana | One deposit |
+| `Claim` | `claim`, player | Solana | When the wallet last took free coins |
 | Treasury | `treasury` | Solana | The host's deposit for a new guest's profile |
 
 One match writes one account, so matches never wait for each other. Profiles stay on Solana, so a player's rating is never locked inside a match.
@@ -170,6 +201,7 @@ Run `pnpm e2e:rollup` in `app/` to measure it again.
 - Players with two wallets can play themselves to raise a rating. Do not attach prizes to ratings without a check for this.
 - The arcade game runs in the browser, so the program cannot check that it was played. The daily limit is what holds tickets back, and a player can use more wallets.
 - The Claw limit is per wallet too, so one person with 23 wallets could empty the season for the price of network fees.
+- Free coins are per wallet as well. They are test tokens, so this only drains the test reserve faster.
 - After an upgrade, a rollup can run the old program for a few minutes. Matches opened there fail until it catches up.
 
 ## Versions
@@ -188,7 +220,7 @@ anchor build --ignore-keys                                    # program and IDL
 cargo build-sbf --tools-version v1.54 --arch v3               # the file devnet accepts, always last
 cargo test -p duel                                            # rules, and parity with the app's engine
 solana program dump -u devnet CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d target/deploy/mpl_core.so   # once, for the season tests
-cargo +stable test --manifest-path tests-rollup/Cargo.toml    # full matches and the season, in one process
+cargo +stable test --manifest-path tests-rollup/Cargo.toml    # full matches, the season and yield decks, in one process
 node scripts/deploy.mjs                                       # deploy or upgrade on devnet
 
 # app/
@@ -196,6 +228,9 @@ pnpm test:rollup-client   # the page's client matches the program
 pnpm e2e:rollup           # a real match on devnet, with timings
 pnpm season:metadata      # write the NFT metadata, then commit and push it
 pnpm season:setup         # start the season and mint the 23 cards (devnet, program owner)
+pnpm yield:dry            # read the Meteora rates and print them
+pnpm yield:setup          # create tUSD and the vault, set the rates, fill the reserve (devnet, program owner)
+pnpm yield:rates          # update the rates (devnet, keeper)
 pnpm dev                  # then open /solana
 ```
 
