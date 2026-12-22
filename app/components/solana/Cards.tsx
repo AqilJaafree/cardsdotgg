@@ -6,6 +6,7 @@ import { useSigner } from "./useSigner";
 import { sendBase } from "@/lib/rollup/match";
 import { decodePlayer, playerAddress, type PlayerCards } from "@/lib/rollup/program";
 import { readSeason, seasonAccounts, type SeasonState } from "@/lib/rollup/season";
+import { markStuck } from "@/lib/rollup/bets";
 import { coinAccounts, readCoins, type CoinState } from "@/lib/rollup/vault";
 
 type Loaded = { cards: PlayerCards | null; season: SeasonState; coins: CoinState };
@@ -38,7 +39,7 @@ export function CardsProvider({ children }: { children: ReactNode }) {
       const coins = coinAccounts(me);
       const all = await connection.getMultipleAccountsInfo([playerAddress(me), ...coins, ...seasonAccounts(me)], "confirmed");
       const player = all[0], at = 1 + coins.length;
-      const loaded = { cards: player ? decodePlayer(player.data) : null, coins: readCoins(all.slice(1, at)), season: readSeason(all.slice(at)) };
+      const loaded = { cards: player ? decodePlayer(player.data) : null, coins: await markStuck(connection, readCoins(all.slice(1, at))), season: readSeason(all.slice(at)) };
       if (current.current === me) setState(loaded);
       return loaded;
     } catch (e) {

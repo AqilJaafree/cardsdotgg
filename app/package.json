@@ -18,7 +18,8 @@
     "season:setup": "tsx scripts/season-setup.ts",
     "yield:dry": "tsx scripts/yield.ts dry",
     "yield:rates": "tsx scripts/yield.ts rates",
-    "yield:setup": "tsx scripts/yield.ts setup"
+    "yield:setup": "tsx scripts/yield.ts setup",
+    "yield:seed": "tsx scripts/yield.ts seed"
   },
   "dependencies": {
     "@hot-labs/near-connect": "^0.12.0",

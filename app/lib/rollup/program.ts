@@ -15,7 +15,7 @@ const MAGIC_CONTEXT_ID = new PublicKey("MagicContext1111111111111111111111111111
 const PACK_QUEUE = new PublicKey(process.env.NEXT_PUBLIC_PACK_QUEUE || "Cuj97ggrhhidhbu39TijNVqE74xvKJ69gDervRUXAxGh");
 
 /** Size of a `Duel` account. Lobbies left over from an older version of the program have another size and are skipped. */
-export const DUEL_SIZE = 1494;
+export const DUEL_SIZE = 1521;
 export const TURN_SECS = 60, LOBBY_SECS = 30, RETRY_SECS = 15, ORACLE_SECS = 180;
 export const Status = { open: 0, playing: 1, finished: 2, cancelled: 3 } as const;
 
@@ -24,6 +24,9 @@ export const pda = (seeds: (string | PublicKey | number)[], program = PROGRAM_ID
 export const duelAddress = (host: PublicKey, session: PublicKey) => pda(["duel", host, session]);
 export const profileAddress = (player: PublicKey) => pda(["profile", player]);
 export const playerAddress = (player: PublicKey) => pda(["player", player]);
+/** The battle wallet of a player's yield deck. */
+export const betAddress = (player: PublicKey, slot: number) => pda(["bet", player, slot]);
+export const VAULT = pda(["vault"]);
 const TREASURY = pda(["treasury"]);
 const VRF_IDENTITY = pda(["identity"]);
 
@@ -60,6 +63,10 @@ export const DISCRIMINATORS = {
   open_yield_deck: [145, 118, 125, 215, 218, 62, 65, 181],
   collect_yield: [167, 192, 142, 13, 25, 97, 42, 162],
   cash_out: [1, 110, 57, 58, 159, 157, 243, 192],
+  host_bet: [10, 122, 29, 243, 91, 52, 161, 139],
+  guest_bet: [203, 136, 26, 51, 185, 181, 15, 84],
+  release_bet: [96, 58, 91, 157, 219, 116, 216, 26],
+  seed_bet: [30, 8, 216, 162, 117, 17, 182, 0],
   Duel: [126, 229, 210, 60, 177, 135, 124, 224],
   Player: [205, 222, 112, 7, 165, 155, 206, 218],
   Profile: [184, 101, 165, 188, 95, 63, 127, 188],
@@ -68,6 +75,7 @@ export const DISCRIMINATORS = {
   Redemption: [112, 75, 232, 189, 22, 114, 156, 203],
   Vault: [211, 8, 232, 43, 2, 152, 117, 119],
   YieldDeck: [189, 96, 79, 224, 194, 61, 164, 11],
+  Bet: [147, 23, 35, 59, 15, 75, 155, 32],
   Claim: [155, 70, 22, 176, 123, 215, 246, 102],
 } as Record<string, number[]>;
 
@@ -80,13 +88,19 @@ export const build = (name: string, keys: AccountMeta[], ...data: (Uint8Array | 
 /** The player's cards, or the program's own address, which is how Anchor marks an optional account as left out. */
 const cardsOf = (player: PublicKey, use: boolean) => readonly(use ? playerAddress(player) : PROGRAM_ID);
 
+const placeBet = (name: "host_bet" | "guest_bet", player: PublicKey, duel: PublicKey, slot: number) =>
+  build(name, [signer(player, true), name === "host_bet" ? writable(duel) : readonly(duel), writable(pda(["yield", player, slot])), writable(betAddress(player, slot)), writable(VAULT), readonly(SystemProgram.programId)], [slot]);
+/** Solana: stake a yield deck on a lobby, just before joining it. */
+export const guestBet = (guest: PublicKey, duel: PublicKey, slot: number) => placeBet("guest_bet", guest, duel, slot);
+
 /** `rival`: the only player who may join. `cards`: the player has a card account, so their saved deck is used. */
-export type MatchOptions = { rival?: PublicKey; cards?: boolean };
+export type MatchOptions = { rival?: PublicKey; cards?: boolean; /** The yield deck to stake. */ betSlot?: number };
 /** Solana: open a lobby and hand it to a rollup. One transaction, signed by the host's wallet. */
-export function openDuel(host: PublicKey, session: PublicKey, deck: number, validator: PublicKey, { rival = PublicKey.default, cards = false }: MatchOptions = {}): TransactionInstruction[] {
+export function openDuel(host: PublicKey, session: PublicKey, deck: number, validator: PublicKey, { rival = PublicKey.default, cards = false, betSlot }: MatchOptions = {}): TransactionInstruction[] {
   const duel = duelAddress(host, session);
   return [
     build("create_duel", [signer(host, true), writable(duel), writable(profileAddress(host)), writable(TREASURY), cardsOf(host, cards), readonly(SystemProgram.programId)], session.toBytes(), [deck], rival.toBytes()),
+    ...(betSlot === undefined ? [] : [placeBet("host_bet", host, duel, betSlot)]),
     build("delegate_duel", [
       signer(host, true),
       writable(pda(["buffer", duel])),
@@ -102,8 +116,8 @@ export function openDuel(host: PublicKey, session: PublicKey, deck: number, vali
 }
 
 const play = (name: string, player: PublicKey, duel: PublicKey, ...data: (Uint8Array | number[])[]) => build(name, [signer(player), writable(duel)], ...data);
-export const joinDuel = (guest: PublicKey, duel: PublicKey, session: PublicKey, deck: number, cards = false) =>
-  build("join_duel", [signer(guest), writable(duel), cardsOf(guest, cards)], session.toBytes(), [deck]);
+export const joinDuel = (guest: PublicKey, duel: PublicKey, session: PublicKey, deck: number, cards = false, betSlot?: number) =>
+  build("join_duel", [signer(guest), writable(duel), cardsOf(guest, cards), readonly(betSlot === undefined ? PROGRAM_ID : betAddress(guest, betSlot))], session.toBytes(), [deck]);
 export const ping = (player: PublicKey, duel: PublicKey) => play("ping", player, duel);
 export const forfeit = (player: PublicKey, duel: PublicKey) => play("forfeit", player, duel);
 export const claimTimeout = (player: PublicKey, duel: PublicKey) => play("claim_timeout", player, duel);
@@ -118,8 +132,8 @@ export const retryRoll = (player: PublicKey, duel: PublicKey) => build("retry_ro
 export const finishDuel = (payer: PublicKey, duel: PublicKey) =>
   build("finish_duel", [signer(payer, true), writable(duel), readonly(PROGRAM_ID), readonly(MAGIC_PROGRAM_ID), writable(MAGIC_CONTEXT_ID)]);
 /** Solana: settle a duel whose automatic settlement did not run. Any wallet may send it. */
-export const settleDuel = (duel: PublicKey, host: PublicKey, guest: PublicKey) =>
-  build("settle", [writable(duel), writable(host), writable(profileAddress(host)), writable(profileAddress(guest)), writable(TREASURY), readonly(SystemProgram.programId)]);
+export const settleDuel = (duel: PublicKey, { host, guest, hostSlot, guestSlot }: Pick<RollupDuel, "host" | "guest" | "hostSlot" | "guestSlot">) =>
+  build("settle", [writable(duel), writable(host), writable(profileAddress(host)), writable(profileAddress(guest)), writable(TREASURY), readonly(SystemProgram.programId), writable(betAddress(host, hostSlot)), writable(betAddress(guest, guestSlot)), writable(VAULT)]);
 
 const cardKeys = (player: PublicKey) => [signer(player, true), writable(playerAddress(player)), readonly(SystemProgram.programId)];
 /** Solana: claim the Pack Ticket of a free arcade play. */
@@ -158,6 +172,9 @@ export type RollupDuel = {
   pending: boolean;
   pendingSince: number;
   host: PublicKey; hostSession: PublicKey; guest: PublicKey; guestSession: PublicKey;
+  /** Both players bet, so the winner takes the other stake. */
+  bet: boolean;
+  hostSlot: number; guestSlot: number; hostStake: bigint; guestStake: bigint;
   game: DuelJson;
 };
 
@@ -169,6 +186,8 @@ export function decodeDuel(data: Uint8Array): RollupDuel {
   const pendingSince = r.i64(), lastMoveAt = r.i64();
   const host = r.key(), hostSession = r.key(), guest = r.key(), guestSession = r.key();
   r.i64(); // deposit
+  const bet = r.bool(), hostSlot = r.u8(), guestSlot = r.u8(), hostStake = r.u64(), guestStake = r.u64();
+  r.i64(); // when the host's stake was locked
   const winner = r.u8(), mover = r.u8(), turn = r.u16();
   const card = (): DuelCard => ({ id: r.u8(), hp: r.u16(), max_hp: r.u16(), energy: r.u8(), atk_bonus: r.u8(), crit_bonus: r.u16(), widen: r.u8(), halved: r.bool(), used: r.bool(), shield_cd: r.u8() });
   const side = (): DuelSide => {
@@ -180,7 +199,7 @@ export function decodeDuel(data: Uint8Array): RollupDuel {
     const f = r.u8();
     return { action: f & 3, side: (f >> 2) & 1, crit: !!(f & 8), dodged: !!(f & 16), ko: !!(f & 32), arg: r.u8(), card: r.u8(), target: r.u8(), damage: r.u16() };
   });
-  return { status, pending, pendingSince, host, hostSession, guest, guestSession, game: { sides, mover, turn, energy_used: false, retreated: false, winner: winner === 255 ? null : winner, last_move_at: lastMoveAt, log } };
+  return { status, pending, pendingSince, host, hostSession, guest, guestSession, bet, hostSlot, guestSlot, hostStake, guestStake, game: { sides, mover, turn, energy_used: false, retreated: false, winner: winner === 255 ? null : winner, last_move_at: lastMoveAt, log } };
 }
 
 export type Profile = { player: PublicKey; rating: number; wins: number; losses: number; draws: number };
@@ -221,6 +240,7 @@ const REFUSALS = [
   "Each picture can be used once per deck.", "You need a Pack Ticket. Play Stacker in the arcade first.", "Today’s free tickets are used. Come back tomorrow.", "Your last pack is still opening.",
   "Only the owner of the game can do that.", "There is no such card.", "The season is not open right now.", "Every card of the season has been pulled.", "Collect your last card first.", "You need a Season Ticket. Play the Claw first.",
   "You already claimed today. Come back tomorrow.", "A deck needs at least 10 tUSD.",
+  "That deck is in a match. Finish the match first.", "That deck has not earned enough to bet yet.", "Your bet is still on its way. Try again in a moment.",
 ];
 /** A failed transaction in plain words. */
 export function explain(e: unknown): string {

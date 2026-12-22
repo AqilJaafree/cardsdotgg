@@ -1,9 +1,9 @@
 "use client";
 import { useEffect, useState } from "react";
 import { useCards } from "./Cards";
-import { rewards } from "@/lib/rollup/vault";
+import { available } from "@/lib/rollup/bets";
 
-/** The player's coins and yield decks. Each deck's `earned` counts up every second, as it does on chain. */
+/** The player's coins and yield decks. Each deck's `earned`, rewards plus winnings, counts up every second, as it does on chain. */
 export function useYield() {
   const { coins, error, refresh } = useCards();
   const [now, setNow] = useState(() => Date.now() / 1000);
@@ -14,7 +14,7 @@ export function useYield() {
   const vault = coins?.vault;
   return {
     coins, vault, error,
-    decks: (coins?.decks ?? []).map((d) => ({ ...d, earned: vault ? rewards(vault, d, now) : 0n })),
+    decks: (coins?.decks ?? []).map((d) => ({ ...d, earned: vault ? available(vault, d, now) : 0n })),
     yearly: (tier: number) => (vault ? `${(vault.rates[tier] / 100).toFixed(1)}%` : "…"),
   };
 }

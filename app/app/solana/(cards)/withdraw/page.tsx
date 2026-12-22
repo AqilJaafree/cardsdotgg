@@ -5,6 +5,7 @@ import { GameScreen } from "@/components/game/GameScreen";
 import { SendButton } from "@/components/solana/SendButton";
 import { fmtEarned, useYield } from "@/components/solana/useYield";
 import { TIERS, fmtUsd } from "@/lib/contracts";
+import { locked, unlock } from "@/lib/rollup/bets";
 import { cashOut } from "@/lib/rollup/vault";
 
 /** The NEAR game's Cash Out page. */
@@ -27,10 +28,11 @@ export default function CashOut() {
           <p>Cashing out closes this deposit and sends everything to your wallet. You keep your cards.</p>
           <div className="gs-chips">
             <div className="gs-chip"><small>Coins you put in</small><b>{fmtUsd(d.principal)} tUSD</b></div>
-            <div className="gs-chip"><small>Rewards</small><b>{fmtEarned(d.earned)} tUSD</b></div>
+            <div className="gs-chip"><small>Rewards and winnings</small><b>{fmtEarned(d.earned)} tUSD</b></div>
           </div>
           <div className="gs-big"><small>You get about</small><b>{fmtUsd(d.principal + d.earned)} tUSD</b></div>
-          <SendButton label="CASH OUT" build={(me) => [cashOut(me, d.slot)]} />
+          {locked(d) && <p className="gs-warn">This deck is in a match. You can cash out when it is over.</p>}
+          <SendButton label="CASH OUT" disabled={locked(d)} build={(me) => [...unlock(me, d), cashOut(me, d.slot)]} />
         </section>
       ))}
     </GameScreen>
