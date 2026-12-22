@@ -141,7 +141,7 @@ function Claw({ onDone }: { onDone: (won: boolean) => void }) {
 
 // ---------------------------------------------------------------- rules
 
-const RULES: Record<"stacker" | "claw", { title: string; steps: React.ReactNode[] }> = {
+const rules = (clawPrice?: string): Record<"stacker" | "claw", { title: string; steps: React.ReactNode[] }> => ({
   stacker: { title: "Stacker rules", steps: [
     <>A row of blocks slides across. Tap <b>STOP</b> (or the board, or Space) to drop it.</>,
     <>Only blocks resting on the row below stay. The rest fall off, so your row gets shorter.</>,
@@ -149,19 +149,19 @@ const RULES: Record<"stacker" | "claw", { title: string; steps: React.ReactNode[
     <>Win or lose, every play gives <b>1 Pack Ticket</b>, up to {ARCADE.freePerDay} a day. Use it to open a free trial pack.</>,
   ] },
   claw: { title: "Claw rules", steps: [
-    <>Insert <b>2 tUSD</b> to play.</>,
+    clawPrice ? <>Insert <b>{clawPrice}</b> to play.</> : <>The Claw is free here, <b>once a day</b>.</>,
     <>The claw slides by itself. Tap <b>DROP</b> when it is right above a capsule. One try.</>,
     <>Win or lose, you get <b>1 Season Ticket</b>. It opens a {"White Flare"} pack: one real card, yours as an NFT.</>,
     <>Grab a capsule and your card has a <b>{ARCADE.winRare}%</b> chance to be rare. Miss and it is <b>{ARCADE.loseRare}%</b>.</>,
   ] },
-};
+});
 
 function Rules({ game, onClose }: { game: "stacker" | "claw"; onClose: () => void }) {
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     addEventListener("keydown", key); return () => removeEventListener("keydown", key);
   }, [onClose]);
-  const r = RULES[game];
+  const r = rules(useChain().season?.price)[game];
   return <div className="arc-sheet" role="dialog" aria-modal="true" aria-label={r.title} onClick={onClose}>
     <section className="qm-card gs-card" onClick={(e) => e.stopPropagation()}>
       <h2>{r.title}</h2>
@@ -184,6 +184,8 @@ export default function Arcade() {
   const [busy, setBusy] = useState(""), [err, setErr] = useState(""), [note, setNote] = useState(""), [rules, setRules] = useState<null | "stacker" | "claw">(null);
 
   const send = chain.useArcade();
+  // Without a price the Claw is free, and `claw_pending` is how many plays are left today.
+  const price = chain.season?.price, pending = t?.claw_pending ?? 0;
   async function tx(label: string, action: ArcadeAction) {
     setBusy(label); setErr("");
     try {
@@ -206,9 +208,9 @@ export default function Arcade() {
       text: r === "ok" ? "+1 Pack Ticket. Open a free trial pack with it." : r === "cancel" ? "You closed the wallet before claiming. Your ticket is still waiting: claim it now." : "Your ticket could not be claimed. Try again." });
   }
 
-  /** Paid play: insert 2 tUSD first, then play. A paid play survives a reload (it waits as claw_pending). */
+  /** Paid play: insert the coin first, then play. A paid play survives a reload (it waits as claw_pending). */
   async function insertCoin() {
-    const r = await tx("Inserting 2 tUSD…", "coin");
+    const r = await tx(`Inserting ${price}…`, "coin");
     if (r === "ok") setPlaying("claw");
     else if (r === "cancel") setNote("You closed the wallet, so nothing was charged.");
   }
@@ -227,7 +229,6 @@ export default function Arcade() {
     <section className="qm-card gs-card arc-play">{playing === "stacker" ? <Stacker onDone={stackerDone} /> : <Claw onDone={clawDone} />}</section>
   </GameScreen>;
 
-  const pending = t?.claw_pending ?? 0;
   return <GameScreen title="ARCADE" tabs={ARCADE_TABS}>
     <div className="arc-wallet" aria-label="Your tickets">
       <span><Ticket size={16} /><b>{t?.pack ?? 0}</b> Pack</span>
@@ -255,12 +256,12 @@ export default function Arcade() {
         <button className="cm-btn cm-packs qm-btn" disabled={!!busy} onClick={() => { setErr(""); setPlaying("stacker"); }}>{t && t.free_left <= 0 ? "PLAY FOR FUN" : "PLAY FREE"}</button>
       </section>
       {chain.season && <section className="qm-card gs-card arc-machine claw">
-        <span className="arc-tag paid">2 tUSD</span>
+        <span className={`arc-tag ${price ? "paid" : "free"}`}>{price ?? "FREE · 1 A DAY"}</span>
         <div className="arc-art" aria-hidden><b /><i /><i /><i /></div>
         <h2>Claw</h2>
         <p>Grab a capsule. Every play wins a <b>Season Ticket</b>.</p>
         <button className="arc-rules-btn" onClick={() => setRules("claw")}><BookOpen size={15} />Rules</button>
-        <button className="cm-btn cm-ranked qm-btn" disabled={!!busy || !accountId} onClick={() => { setNote(""); pending > 0 ? setPlaying("claw") : insertCoin(); }}>{pending > 0 ? `PLAY (${pending} PAID)` : "INSERT 2 tUSD"}</button>
+        <button className="cm-btn cm-ranked qm-btn" disabled={!!busy || !accountId || (!price && !pending)} onClick={() => { setNote(""); pending > 0 ? setPlaying("claw") : insertCoin(); }}>{price ? (pending > 0 ? `PLAY (${pending} PAID)` : `INSERT ${price}`) : pending || !t ? "PLAY FREE" : "BACK TOMORROW"}</button>
       </section>}
     </div>}
 

@@ -4,32 +4,36 @@ import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import type { TransactionInstruction } from "@solana/web3.js";
 import { sendBase } from "@/lib/rollup/match";
 import { decodePlayer, playerAddress, type PlayerCards } from "@/lib/rollup/program";
+import { readSeason, seasonAccounts, type SeasonState } from "@/lib/rollup/season";
 
+type Loaded = { cards: PlayerCards | null; season: SeasonState };
 type CardsState = {
   /** Undefined while loading, null when the player has no card account yet. */
   cards?: PlayerCards | null;
+  /** The White Flare season, with this player's tickets. Undefined while loading. */
+  season?: SeasonState;
   error?: Error;
-  /** Read the account again and return it. */
-  refresh: () => Promise<PlayerCards | null>;
-  /** Send instructions to Solana with the player's wallet, then read the account again. */
+  /** Read everything again and return it. */
+  refresh: () => Promise<Loaded | null>;
+  /** Send instructions to Solana with the player's wallet, then read everything again. */
   send: (...ixs: TransactionInstruction[]) => Promise<void>;
 };
 const Ctx = createContext<CardsState | null>(null);
 
-/** The connected player's cards, tickets and decks, read once for every Solana page. */
+/** The connected player's cards, tickets, decks and season, read once for every Solana page. */
 export function CardsProvider({ children }: { children: ReactNode }) {
   const { connection } = useConnection();
   const { publicKey: me, signTransaction } = useWallet();
-  const [state, setState] = useState<{ cards?: PlayerCards | null; error?: Error }>({});
+  const [state, setState] = useState<Partial<Loaded> & { error?: Error }>({});
   const current = useRef(me); current.current = me;
 
   const refresh = useCallback(async () => {
     if (!me) return null;
     try {
-      const info = await connection.getAccountInfo(playerAddress(me), "confirmed");
-      const cards = info ? decodePlayer(info.data) : null;
-      if (current.current === me) setState({ cards });
-      return cards;
+      const [player, ...rest] = await connection.getMultipleAccountsInfo([playerAddress(me), ...seasonAccounts(me)], "confirmed");
+      const loaded = { cards: player ? decodePlayer(player.data) : null, season: readSeason(rest) };
+      if (current.current === me) setState(loaded);
+      return loaded;
     } catch (e) {
       if (current.current === me) setState((s) => ({ ...s, error: e as Error }));
       throw e;

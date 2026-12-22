@@ -11,6 +11,23 @@ export type ArcadeAction = "ticket" | "coin" | "claw-won" | "claw-lost";
 export type ArcadeReply = { status: "ok" | "cancel" | "fail"; error?: string };
 export type BuilderDeck = { id: string; tier: number; label: string; locked: boolean };
 
+export type SeasonCards = {
+  /** Every token of the season, in the vault or not. */
+  all?: RwaTokenJson[];
+  /** The ids that are the player's. */
+  mine: Set<number>;
+  stock?: RwaStockJson;
+  info?: SeasonJson;
+  refetch: () => void;
+  /** Move a card to another account. Throws in plain words. */
+  send: (id: number, to: string) => Promise<void>;
+  /** Pulled by the player and still waiting to be moved to their wallet. */
+  waiting?: number;
+  collect?: () => Promise<void>;
+  /** Burn the token for the physical card. `ask` is what the player must agree to first. */
+  redeem?: { ask: string; run: (id: number) => Promise<void> };
+};
+
 /**
  * What the shared screens need from a blockchain. NEAR and Solana each provide one, so the arcade, packs, collection,
  * market and deck builder are the same screens on both, and neither game loads the other's wallet code.
@@ -36,8 +53,12 @@ export type GameChain = {
   /** The deck being edited, `wanted` or the first one. `saved.data` is what the chain has. */
   useBuilder: (wanted: string | null) => { decks: BuilderDeck[]; deck?: BuilderDeck; saved: { data?: DeckCardsJson; error?: Error; refetch: () => void } };
   SaveDeck: ComponentType<{ deck: BuilderDeck; cards: number[]; art: number[]; onSaved: () => void }>;
-  /** The White Flare season: tokenized physical cards. They exist once, on NEAR, so only NEAR has it. */
-  season?: { Stats: ComponentType; Grid: ComponentType<{ query: string; onlyOwned: boolean; onOnlyOwned: (v: boolean) => void }> };
+  /** The White Flare season: tokenized physical cards. */
+  season?: {
+    /** What a Claw play costs. Left out = free, a few plays a day. */
+    price?: string;
+    useCards: () => SeasonCards;
+  };
   useSeasonPack: () => { info?: SeasonJson; stock?: RwaStockJson; open: () => Promise<RwaTokenJson> } | null;
   /** Buys a graded card. Without it the market links to the seller's page. */
   BuySheet?: ComponentType<{ listing: SolListing; usd: { near: number; sol: number; usdc: number } | null; onClose: () => void }>;

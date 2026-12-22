@@ -1,12 +1,11 @@
 "use client";
 import dynamic from "next/dynamic";
 import type { ReactNode } from "react";
-import { SeasonGrid, SeasonStats } from "@/components/game/SeasonCollection";
 import { TxButton } from "@/components/TxButton";
 import { A } from "@/lib/contracts";
 import { isCancel, readable } from "@/lib/errors";
 import { ARCADE, landed, type TicketsJson } from "@/lib/game/arcade";
-import { ChainProvider, type ArcadeAction, type GameChain } from "@/lib/game/chain";
+import { ChainProvider, type ArcadeAction, type GameChain, type SeasonCards } from "@/lib/game/chain";
 import type { DeckCardsJson } from "@/lib/game/duel";
 import type { RwaStockJson, RwaTokenJson } from "@/lib/game/rwa";
 import { useCollection, type CollectionJson, type SeasonJson } from "@/lib/game/useCollection";
@@ -104,6 +103,23 @@ function useSeasonPack() {
   return { info, stock: stock.data, open };
 }
 
+/** Every season token (minted or still in packs), the stock and the season window, for the collection's season tab. */
+function useSeasonCards(): SeasonCards {
+  const { accountId, call } = useWallet();
+  const all = useView<RwaTokenJson[]>(A.game, "rwa_all", {}, { enabled: !!A.game, interval: 30000 });
+  const stock = useView<RwaStockJson>(A.game, "rwa_stock", {}, { enabled: !!A.game, interval: 30000 });
+  const info = useView<SeasonJson>(A.game, "get_season", {}, { enabled: !!A.game, interval: 60000 }).data;
+  return {
+    all: all.data, stock: stock.data, info,
+    mine: new Set((all.data ?? []).filter((t) => !!accountId && t.owner === accountId).map((t) => t.id)),
+    refetch: () => { all.refetch(); stock.refetch(); },
+    send: async (id, to) => {
+      const r = await call({ receiverId: A.game!, methodName: "nft_transfer", args: { token_id: String(id), receiver_id: to }, gas: TGAS(30), deposit: ONE_YOCTO });
+      if (r.failure) throw new Error(r.failure);
+    },
+  };
+}
+
 function useBuilder(wanted: string | null) {
   const { decks } = useDecks();
   const live = decks.filter((d) => !d.retired).map((d) => ({ id: String(d.id), tier: d.tier, label: `Deck #${d.id}`, locked: d.locked > 0n }));
@@ -128,7 +144,7 @@ const NEAR: GameChain = {
   useCollection,
   useDeckTiers: () => useDecks().decks.filter((d) => !d.retired).map((d) => d.tier),
   useTickets, useArcade, useOpenPack, useSeasonPack, useBuilder, SaveDeck, BuySheet,
-  season: { Stats: SeasonStats, Grid: SeasonGrid },
+  season: { price: "2 tUSD", useCards: useSeasonCards },
 };
 
 export const NearChain = ({ children }: { children: ReactNode }) => <ChainProvider chain={NEAR}>{children}</ChainProvider>;

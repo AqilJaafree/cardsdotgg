@@ -19,8 +19,8 @@ export const DUEL_SIZE = 1494;
 export const TURN_SECS = 60, LOBBY_SECS = 30, RETRY_SECS = 15, ORACLE_SECS = 180;
 export const Status = { open: 0, playing: 1, finished: 2, cancelled: 3 } as const;
 
-const pda = (seeds: (string | PublicKey)[], program = PROGRAM_ID) =>
-  PublicKey.findProgramAddressSync(seeds.map((s) => (typeof s === "string" ? Buffer.from(s) : s.toBuffer())), program)[0];
+export const pda = (seeds: (string | PublicKey | number)[], program = PROGRAM_ID) =>
+  PublicKey.findProgramAddressSync(seeds.map((s) => (typeof s === "string" ? Buffer.from(s) : typeof s === "number" ? Buffer.from([s]) : s.toBuffer())), program)[0];
 export const duelAddress = (host: PublicKey, session: PublicKey) => pda(["duel", host, session]);
 export const profileAddress = (player: PublicKey) => pda(["profile", player]);
 export const playerAddress = (player: PublicKey) => pda(["player", player]);
@@ -44,15 +44,26 @@ export const DISCRIMINATORS = {
   retry_roll: [57, 206, 183, 220, 79, 56, 227, 191],
   save_deck: [60, 123, 78, 73, 68, 233, 192, 56],
   settle: [175, 42, 185, 87, 144, 131, 102, 212],
+  start_season: [152, 173, 197, 144, 221, 79, 236, 62],
+  set_season_window: [183, 103, 246, 53, 82, 56, 119, 24],
+  mint_card: [58, 198, 225, 36, 193, 210, 202, 108],
+  play_claw: [204, 76, 166, 182, 228, 212, 248, 25],
+  open_season_pack: [170, 130, 170, 33, 76, 111, 36, 88],
+  retry_season_pack: [25, 83, 12, 234, 54, 126, 60, 190],
+  collect_card: [185, 212, 169, 67, 110, 82, 76, 201],
+  redeem_card: [131, 111, 251, 88, 180, 136, 12, 25],
   Duel: [126, 229, 210, 60, 177, 135, 124, 224],
   Player: [205, 222, 112, 7, 165, 155, 206, 218],
   Profile: [184, 101, 165, 188, 95, 63, 127, 188],
+  Season: [76, 67, 93, 156, 180, 157, 248, 47],
+  Pass: [40, 247, 140, 113, 56, 14, 57, 44],
+  Redemption: [112, 75, 232, 189, 22, 114, 156, 203],
 } as Record<string, number[]>;
 
-const signer = (pubkey: PublicKey, isWritable = false): AccountMeta => ({ pubkey, isSigner: true, isWritable });
-const writable = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true });
-const readonly = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false });
-const build = (name: string, keys: AccountMeta[], ...data: (Uint8Array | number[])[]) =>
+export const signer = (pubkey: PublicKey, isWritable = false): AccountMeta => ({ pubkey, isSigner: true, isWritable });
+export const writable = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true });
+export const readonly = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false });
+export const build = (name: string, keys: AccountMeta[], ...data: (Uint8Array | number[])[]) =>
   new TransactionInstruction({ programId: PROGRAM_ID, keys, data: Buffer.concat([DISCRIMINATORS[name], ...data].map((d) => Buffer.from(d))) });
 
 /** The player's cards, or the program's own address, which is how Anchor marks an optional account as left out. */
@@ -105,13 +116,14 @@ export const earnTicket = (player: PublicKey) => build("earn_ticket", cardKeys(p
 /** Solana: save the 8 cards, and the picture on each, of one deck type. */
 export const saveDeck = (player: PublicKey, deck: number, cards: number[], art: number[]) => build("save_deck", cardKeys(player), [deck], cards, art);
 
-const packKeys = (player: PublicKey) =>
-  [signer(player, true), writable(playerAddress(player)), writable(PACK_QUEUE), readonly(VRF_IDENTITY), readonly(VRF_PROGRAM_ID), readonly(SYSVAR_SLOT_HASHES_PUBKEY), readonly(SystemProgram.programId)];
+/** What an instruction needs, last, to ask for a random number on Solana. */
+export const randomKeys = () => [writable(PACK_QUEUE), readonly(VRF_IDENTITY), readonly(VRF_PROGRAM_ID), readonly(SYSVAR_SLOT_HASHES_PUBKEY), readonly(SystemProgram.programId)];
+const packKeys = (player: PublicKey) => [signer(player, true), writable(playerAddress(player)), ...randomKeys()];
 /** Solana: open a pack with a Pack Ticket. It is filled a moment later, when its random number arrives. */
 export const openPack = (player: PublicKey) => build("open_pack", packKeys(player));
 export const retryPack = (player: PublicKey) => build("retry_pack", packKeys(player));
 
-class Reader {
+export class Reader {
   private at = 8;
   private view: DataView;
   constructor(private data: Uint8Array) { this.view = new DataView(data.buffer, data.byteOffset, data.byteLength); }
@@ -125,7 +137,7 @@ class Reader {
   key = () => { const v = new PublicKey(this.data.subarray(this.at, this.at + 32)); this.at += 32; return v; };
   list = <T>(item: () => T): T[] => Array.from({ length: this.u32() }, item);
 }
-const isAccount = (data: Uint8Array, name: string) => DISCRIMINATORS[name].every((b, i) => data[i] === b);
+export const isAccount = (data: Uint8Array, name: string) => DISCRIMINATORS[name].every((b, i) => data[i] === b);
 
 export type RollupDuel = {
   status: number;
@@ -193,7 +205,8 @@ const REFUSALS = [
   "The other player left that lobby.", "A turn has to end with an attack.", "Energy is already attached this turn.", "You already retreated this turn.",
   "There is no card in that bench slot.", "Not enough Energy to attack.", "Retreat costs 1 Energy.",
   "That lobby is for another player.", "A deck is 8 different cards.", "You have not unlocked that creature yet.", "You have not unlocked that picture yet.",
-  "Each picture can be used once per deck.", "You need a Pack Ticket. Play Stacker in the arcade first.", "Today’s 3 free tickets are used. Come back tomorrow.", "Your last pack is still opening.",
+  "Each picture can be used once per deck.", "You need a Pack Ticket. Play Stacker in the arcade first.", "Today’s free tickets are used. Come back tomorrow.", "Your last pack is still opening.",
+  "Only the owner of the game can do that.", "There is no such card.", "The season is not open right now.", "Every card of the season has been pulled.", "Collect your last card first.", "You need a Season Ticket. Play the Claw first.",
 ];
 /** A failed transaction in plain words. */
 export function explain(e: unknown): string {

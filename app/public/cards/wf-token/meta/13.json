@@ -1,0 +1,23 @@
+{
+  "name": "Scrafty SV11W 055",
+  "description": "One physical card held by Cardsdotgg. This is its only token on Solana. Devnet test token.",
+  "image": "https://raw.githubusercontent.com/AqilJaafree/cardsdotgg/fbbdb5634b767da555fafc4f197089b6879162ea/app/public/cards/wf-token/Scrafty.SV11W.55.57777.jpeg",
+  "attributes": [
+    {
+      "trait_type": "Set",
+      "value": "SV11W"
+    },
+    {
+      "trait_type": "Number",
+      "value": "055"
+    },
+    {
+      "trait_type": "Rarity",
+      "value": "U"
+    },
+    {
+      "trait_type": "Copies",
+      "value": "1"
+    }
+  ]
+}

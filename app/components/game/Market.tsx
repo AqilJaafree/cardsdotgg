@@ -11,7 +11,7 @@ import type { SolListing } from "@/lib/solana/listings";
 type Item = {
   key: string; name: string; blurb: string; cost: string; art: React.ReactNode;
   /** Live items redeem tickets; upcoming ones are only listed. */
-  /** Needs Season Tickets, which only exist where the season does. */
+  /** Needs Season Tickets. */
   season?: boolean;
   live?: { have: number; href: string; earn: string; earnHref: string };
 };
