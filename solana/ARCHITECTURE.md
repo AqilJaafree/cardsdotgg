@@ -84,6 +84,19 @@ Put test coins in, get a deck that earns, cash out at any time. The limits are t
 - **Bad readings.** The keeper refuses a reply for the wrong pool or tokens, a blacklisted pool, or one under $50,000. The program moves each rate by at most 2 points per update, unless the owner forces it.
 - **Deposits are kept apart from rewards.** If the reserve runs dry, rewards stop but deposits can still be cashed out.
 
+## Match bets
+
+As on NEAR, a match can carry a small bet paid from yield, never from the deposit. Each player stakes 0.1% of their own deposit. The winner gets the other stake less 5%, which goes back to the reserve. If either player has no deck of that type that has earned enough, the match is just for rank.
+
+1. **Host.** `host_bet` locks the stake on Solana in the same transaction that opens the lobby, so it is still one approval.
+2. **Guest.** `guest_bet` locks the guest's stake on Solana, then `join_duel` on the rollup reads it from there. That is two approvals, and the first one costs a network fee. A guest without SOL plays for rank.
+3. **Play.** Coins never go to the rollup. The match only carries the two amounts.
+4. **Settle.** `settle` moves the stakes in the same step that updates the ratings. A draw, a cancelled lobby or a match for rank gives each stake back.
+
+- **Leaving early does not help.** A locked stake blocks `cash_out`, and `release_bet` only returns it once the match is gone or 6 hours have passed. The longest match possible ends before that: 1 hour to join, then 64 turns of at most 4 minutes.
+- **A missed seat.** If someone else joins first, the guest's stake stays locked until that match ends. The app then takes it back with the next bet, collect or cash out.
+- **First bets.** A deck at 50% a year earns its stake in about 18 hours, at 1.7% in about 3 weeks. For a demo, the owner can add coins from the reserve with `pnpm yield:seed`.
+
 ## White Flare: real cards as NFTs
 
 All 23 physical cards are minted on Solana, including the ones already pulled on NEAR testnet. **The Solana NFT is the claim to the physical card.** A NEAR testnet token for the same card no longer is. The NEAR season is a separate contract and keeps running until its owner closes it.
@@ -107,8 +120,9 @@ These are devnet test tokens. Before real claims on mainnet, this needs a limit 
 | `open_pack`, `retry_pack` | Solana | Player wallet | Spend a ticket and ask for the random number |
 | `fill_pack` | Solana | VRF oracle only | Put the cards in the pack |
 | `claim_coins`, `open_yield_deck`, `collect_yield`, `cash_out` | Solana | Player wallet | Get coins, earn, and take them back |
+| `host_bet`, `guest_bet`, `release_bet` | Solana | Player wallet | Stake a deck on a match, or take back a stake no match will settle |
 | `set_rates` | Solana | Keeper or program owner | Update the yearly rates |
-| `open_vault`, `fund_reserve`, `set_keeper` | Solana | Program owner | Set up the vault |
+| `open_vault`, `fund_reserve`, `set_keeper`, `seed_bet` | Solana | Program owner | Set up the vault |
 | `start_season`, `mint_card`, `set_season_window` | Solana | Program owner | Set up the White Flare season |
 | `play_claw`, `open_season_pack`, `retry_season_pack` | Solana | Player wallet | Get and spend a Season Ticket |
 | `fill_season_pack` | Solana | VRF oracle only | Reserve a random card |
@@ -119,7 +133,7 @@ These are devnet test tokens. Before real claims on mainnet, this needs a limit 
 | `resolve_turn` | Rollup | VRF oracle only | Land the attack |
 | `retry_roll`, `claim_timeout`, `forfeit`, `cancel_duel` | Rollup | Session key | Recover or leave |
 | `finish_duel` | Rollup | Anyone | Return the duel and schedule `settle` |
-| `settle` | Solana | Nobody (or anyone, as a fallback) | Update ratings, return rent, close the duel |
+| `settle` | Solana | Nobody (or anyone, as a fallback) | Update ratings, move the stakes, return rent, close the duel |
 
 ## Accounts
 
@@ -135,6 +149,7 @@ These are devnet test tokens. Before real claims on mainnet, this needs a limit 
 | `Vault` | `vault` | Solana | Rates, reserve and total deposits. Can mint tUSD and owns the pot |
 | tUSD, pot | `tusd` / `pot` | Solana, owned by the token program | The coin, and every coin deposited or in reserve |
 | `YieldDeck` | `yield`, player, slot 0–4 | Solana | One deposit |
+| `Bet` | `bet`, player, slot 0–4 | Solana | A deck's battle wallet: winnings, and the stake of its current match |
 | `Claim` | `claim`, player | Solana | When the wallet last took free coins |
 | Treasury | `treasury` | Solana | The host's deposit for a new guest's profile |
 
@@ -201,6 +216,7 @@ Run `pnpm e2e:rollup` in `app/` to measure it again.
 - Players with two wallets can play themselves to raise a rating. Do not attach prizes to ratings without a check for this.
 - The arcade game runs in the browser, so the program cannot check that it was played. The daily limit is what holds tickets back, and a player can use more wallets.
 - The Claw limit is per wallet too, so one person with 23 wallets could empty the season for the price of network fees.
+- The same goes for bets: a player with two wallets can bet against themselves, which only costs them the 5%.
 - Free coins are per wallet as well. They are test tokens, so this only drains the test reserve faster.
 - After an upgrade, a rollup can run the old program for a few minutes. Matches opened there fail until it catches up.
 
@@ -220,7 +236,7 @@ anchor build --ignore-keys                                    # program and IDL
 cargo build-sbf --tools-version v1.54 --arch v3               # the file devnet accepts, always last
 cargo test -p duel                                            # rules, and parity with the app's engine
 solana program dump -u devnet CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d target/deploy/mpl_core.so   # once, for the season tests
-cargo +stable test --manifest-path tests-rollup/Cargo.toml    # full matches, the season and yield decks, in one process
+cargo +stable test --manifest-path tests-rollup/Cargo.toml    # full matches, the season, yield decks and bets, in one process
 node scripts/deploy.mjs                                       # deploy or upgrade on devnet
 
 # app/
@@ -231,6 +247,7 @@ pnpm season:setup         # start the season and mint the 23 cards (devnet, prog
 pnpm yield:dry            # read the Meteora rates and print them
 pnpm yield:setup          # create tUSD and the vault, set the rates, fill the reserve (devnet, program owner)
 pnpm yield:rates          # update the rates (devnet, keeper)
+pnpm yield:seed <player> <deck number> <tUSD>   # give a deck coins to bet with (devnet, program owner)
 pnpm dev                  # then open /solana
 ```
 

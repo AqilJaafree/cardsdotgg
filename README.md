@@ -4,21 +4,22 @@
 
 # cardsdotgg
 
-**Yield-funded card battles on NEAR. Deposit, build a deck, win packs in the arcade, collect real graded cards, and duel turn by turn with every move recorded onchain.**
+**Yield-funded card battles on NEAR, with a real-time version on Solana. Deposit, build a deck, win packs in the arcade, collect real graded cards, and duel turn by turn with every move recorded onchain.**
 
 [![NEAR testnet](https://img.shields.io/badge/NEAR-testnet-00ec97?logo=near&logoColor=white)](https://testnet.nearblocks.io/address/9cc71b1795d97d7afedcf6ca6863a9134b9adb117301f79d84424d5471daf0f4)
+[![Solana devnet](https://img.shields.io/badge/Solana-devnet-9945ff?logo=solana&logoColor=white)](#solana-version)
 [![Rust](https://img.shields.io/badge/contracts-Rust-b7410e?logo=rust&logoColor=white)](near)
 [![Next.js](https://img.shields.io/badge/app-Next.js%2014-black?logo=nextdotjs)](app)
-[![Yield data](https://img.shields.io/badge/yield%20data-Rhea%20pools-6c47ff)](#where-rhea-data-is-used)
+[![Yield data](https://img.shields.io/badge/yield%20data-Rhea%20%2B%20Meteora-6c47ff)](#where-rhea-data-is-used)
 [![Status](https://img.shields.io/badge/status-prototype-orange)](#overview)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![NEAR HACKATHON](https://img.shields.io/badge/built%20at-NEAR%20HACKATHON-00ec97)](#built-at-near-hackathon)
 
-[Problem](#problem) · [Why NEAR](#why-near) · [App tour](#app-tour) · [How it works](#how-it-works) · [Game rules](#game-rules) · [Architecture](#architecture) · [Quick start](#quick-start)
+[Problem](#problem) · [Why NEAR](#why-near) · [App tour](#app-tour) · [How it works](#how-it-works) · [Game rules](#game-rules) · [Architecture](#architecture) · [Solana version](#solana-version) · [Quick start](#quick-start)
 
 </div>
 
-> Test tokens have no real value. The contracts are unaudited prototypes on NEAR testnet. The one exception is **Buy with NEAR** on graded cards, which spends real NEAR on mainnet.
+> Test tokens have no real value. The contracts are unaudited prototypes on NEAR testnet and Solana devnet. The one exception is **Buy with NEAR** on graded cards, which spends real NEAR on mainnet.
 
 ## Table of contents
 
@@ -29,7 +30,8 @@
 - [How it works](#how-it-works)
 - [Game rules](#game-rules)
 - [Architecture](#architecture)
-- [Live contracts](#live-contracts-near-testnet)
+- [Solana version](#solana-version)
+- [Live contracts](#live-contracts)
 - [Quick start](#quick-start)
 - [Deploy to NEAR testnet](#deploy-to-near-testnet)
 - [Where Rhea data is used](#where-rhea-data-is-used)
@@ -61,6 +63,7 @@ cardsdotgg is a trading-card battler where your deck is a DeFi position. You put
 - **Graded cards in the market.** The 5 cheapest graded Pokémon cards on Collector Crypt and on Magic Eden, bought with NEAR through NEAR Intents.
 - **Play without signing every move.** Matchmaking adds a restricted "quick play" key, so a duel has no wallet pop-ups.
 - **Practice for free.** Practice plays the same rules against the computer, with your own saved deck, and sends nothing to the chain.
+- **Two chains, two separate games.** The NEAR game is at `/` and the [Solana version](#solana-version) at `/solana`. They share screens and rules, but not coins, cards or ratings. Unless a section says Solana, it describes the NEAR game.
 
 > **Status:** deployed on NEAR testnet and exercised end to end (claim, deposit, seed, challenge, accept, resolve, replay, withdraw), plus a full turn-based duel with session keys only (`pnpm e2e:duel`), a free arcade ticket opening a trial pack with ownership checks (`pnpm e2e:packs`), and the claw-to-NFT season flow (`pnpm e2e:season`). Players have pulled 8 of the 23 White Flare cards on testnet.
 
@@ -277,6 +280,7 @@ The class wheel is Stable > Treasury > Gold > Credit > BTC > Stable. The class w
 - **Rare odds:** 8 cards printed Uncommon or above are rare (`set_rwa_rare`). A won Claw ticket draws a rare card 75% of the time, a lost one 25%, from the block's random seed. The win itself is reported by the app.
 - **NEP-171 NFTs:** the cards are standard NEAR NFTs inside the game contract: NEP-171 core, NEP-177 metadata (title, photo, set and number), NEP-178 approvals for marketplaces, NEP-181 enumeration and NEP-297 events. Holders can send them from the collection.
 - **Collectibles only:** they are not deck pictures and give no battle perk.
+- **Also on Solana:** the same 23 cards are minted on Solana devnet, and the Solana NFT is now the claim to the physical card. See [White Flare on Solana](#white-flare-on-solana).
 
 ### Graded cards (NEAR Intents)
 
@@ -341,11 +345,64 @@ flowchart TB
 
 Contract changes are made so existing state keeps loading: new data goes in new storage maps, and older records are still read and converted.
 
-### Solana version
+## Solana version
 
-A separate Solana devnet version of the duel lives in [`solana/`](solana/ARCHITECTURE.md) and at `/solana` in the app. Matches run on a MagicBlock Ephemeral Rollup: one wallet approval, then free moves with no pop-ups. It also has friend challenges, the arcade, packs, the collection, custom decks, the market, and yield decks whose rates are read from [Meteora](https://www.meteora.ag) pools on Solana mainnet. The 23 White Flare cards are minted there again as Solana NFTs, and those are the claim to the physical cards. It does not use the NEAR contracts.
+The same game at `/solana`, on Solana devnet, with its own program and wallet. It does not use the NEAR contracts. Solana keeps what must last: ratings, cards, tickets, decks and coins. Each match runs on a [MagicBlock](https://www.magicblock.xyz) Ephemeral Rollup, so moves are fast and free.
 
-## Live contracts (NEAR testnet)
+The full design, account list and measurements are in [`solana/ARCHITECTURE.md`](solana/ARCHITECTURE.md).
+
+> **Status:** matches, packs, yield decks, match bets and the White Flare season are live on devnet. Bets have been played through on a simulated Solana and rollup, but not yet in a real devnet match.
+
+```mermaid
+flowchart LR
+  W[Solana wallet] -->|one approval| S[duel program<br/>Solana devnet]
+  S -->|lobby is delegated| R[MagicBlock rollup<br/>lobby and match]
+  K[Session key<br/>in the browser] -->|every move, no pop-up| R
+  V[VRF oracle] -->|random rolls| R
+  V -->|pack contents| S
+  R -->|match settles by itself| S
+  M[(Meteora pools<br/>Solana mainnet)] --> Y[yield.ts keeper] -->|yearly rates| S
+```
+
+### How it differs from NEAR
+
+| | NEAR | Solana |
+| --- | --- | --- |
+| **First match** | Claim coins, deposit, get a deck | Connect a wallet and play a starter deck |
+| **Approvals** | One, which adds a quick-play key | One, which includes the session key. A guest who bets approves twice |
+| **A turn** | A NEAR transaction | A rollup transaction, pushed live to both players |
+| **Turn timer** | 5 minutes | 60 seconds |
+| **Joining a match** | Network fees | Free, even with 0 SOL. Betting needs a little SOL |
+| **Coins** | tUSD and tNEAR | tUSD only, with no swap page |
+| **Claw** | 2 tUSD | Free, once a day |
+| **Yield rates** | Rhea | Meteora |
+| **Graded cards** | Buy with NEAR in the app | Link to the seller's page |
+
+In a measured 19-turn devnet match, played from Southeast Asia on the Singapore rollup, a move was accepted in 71 ms and an attack landed on both screens in 92 ms (medians).
+
+### Yield decks and match bets
+
+1. **Get coins.** Claim 1,000 free tUSD every 24 hours.
+2. **Deposit.** Put in at least 10 tUSD to open a Guardian, Balanced or Degen deck. A wallet can have up to 5.
+3. **Earn.** Rewards add up every second at the deck type's rate, up to 50% a year.
+4. **Bet.** A match stakes 0.1% of the deposit, taken from rewards and never from the deposit. The winner gets the other stake less 5%, which goes back to the reserve.
+5. **Collect or cash out.** Take the rewards and winnings, or close the deck and get the deposit back too.
+
+A bet counts only if both players place one. Otherwise the match is for rank only and any stake is returned, as it is after a draw or a cancelled lobby. Stakes are locked on Solana before the match starts, and a deck cannot be cashed out while its stake is locked.
+
+The rates come from one [Meteora](https://www.meteora.ag) DLMM pool per deck type: USDC-USDT for Guardian, SOL-USDC for Balanced and HYPE-SOL for Degen. The rate is the last 24 hours of fees x 365 / TVL. It is for the whole pool and ignores impermanent loss. Rates change only when the keeper script runs. Deposits are not put into Meteora, and rewards are test tUSD from a reserve the owner fills.
+
+### White Flare on Solana
+
+All 23 physical cards are minted as [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core) NFTs, including those already pulled on NEAR testnet. **The Solana NFT is the claim to the physical card; the NEAR token for the same card no longer is.**
+
+A Season Ticket from the Claw opens a pack, the VRF oracle picks a card from those left, and the player collects the NFT to their wallet. Redeeming burns the NFT and records who is owed the card. Shipping is not built.
+
+Addresses are under [Live contracts](#solana-devnet).
+
+## Live contracts
+
+### NEAR testnet
 
 | Contract | Account |
 | --- | --- |
@@ -357,6 +414,17 @@ A separate Solana devnet version of the duel lives in [`solana/`](solana/ARCHITE
 Explorer: <https://testnet.nearblocks.io>. NEAR keeps one contract per account, so the game contract lives on the owner account and the other three on implicit accounts.
 
 NEAR needs wasm built with `--cfg near` (what `cargo near build` sets). A plain `cargo build` produces wasm whose panics have no message, so errors in the app show as a generic crash. Build with `RUSTFLAGS="--cfg near -C link-arg=-s" cargo build --target wasm32-unknown-unknown --release --workspace`.
+
+### Solana devnet
+
+| Contract | Address |
+| --- | --- |
+| duel program (matches, ratings, packs, arcade, White Flare season, yield decks, bets) | [`GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs`](https://explorer.solana.com/address/GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs?cluster=devnet) |
+| Yield vault | [`9C4K9unMNwQ4dJMP4tQjvnzyoHBtemBZdMtBwgjwYhMd`](https://explorer.solana.com/address/9C4K9unMNwQ4dJMP4tQjvnzyoHBtemBZdMtBwgjwYhMd?cluster=devnet) |
+| tUSD mint | [`6VyfAy6kdMK7nB7obJAVqktXeyeCxKpHXGsqMGAecJA`](https://explorer.solana.com/address/6VyfAy6kdMK7nB7obJAVqktXeyeCxKpHXGsqMGAecJA?cluster=devnet) |
+| White Flare NFT collection | [`8E4RyihTmmqTbTL6BfceYd3x8gBWz3p9sVzM6Qw73Xwr`](https://explorer.solana.com/address/8E4RyihTmmqTbTL6BfceYd3x8gBWz3p9sVzM6Qw73Xwr?cluster=devnet) |
+
+One program runs the whole Solana game. It owns the vault, the tUSD mint and the NFT collection. Source: [`solana/programs/duel`](solana/programs/duel).
 
 ## Quick start
 
@@ -386,6 +454,28 @@ pnpm run-once                              # also writes rates and the NEAR pric
 
 **First run in the app:** open `/`, tap PRACTICE to play right away with no wallet. To play online, tap BATTLE, connect a wallet, then GET COINS (claim free coins, make a deck) and FIND OPPONENT. You also need a little testnet NEAR for fees: open the wallet sheet (top right) and tap GET TESTNET NEAR, which opens [NEAR's official faucet](https://docs.near.org/getting-started/faucet). Then play Stacker in the ARCADE for free Pack Tickets.
 
+### Run and deploy the Solana version
+
+To play, start the app as above, open `/solana` and connect a Solana wallet set to **devnet**, such as Phantom or Solflare. PRACTICE needs no wallet. Opening a lobby, claiming coins and opening packs need a little devnet SOL from the [Solana faucet](https://faucet.solana.com); joining a match without a bet does not.
+
+Building the program needs Solana 3.1.9, Rust 1.89.0 and Anchor 1.0.2.
+
+```bash
+cd solana
+anchor build --ignore-keys                              # program and IDL
+cargo build-sbf --tools-version v1.54 --arch v3         # the file devnet accepts, always last
+node scripts/deploy.mjs                                 # deploy or upgrade (program owner)
+
+cd ../app
+pnpm yield:dry                                          # read the Meteora rates and print them
+pnpm yield:setup                                        # once: create tUSD and the vault, fill the reserve (owner)
+pnpm yield:rates                                        # update the rates (keeper)
+pnpm yield:seed <player> <deck number> <tUSD>           # give a deck coins to bet with, for demos (owner)
+pnpm season:setup                                       # start the season and mint the 23 cards (owner)
+```
+
+The app needs no settings for devnet. `NEXT_PUBLIC_SOLANA_RPC` and `NEXT_PUBLIC_MAGICBLOCK_ROUTER` override the defaults.
+
 ### Deploy to NEAR testnet
 
 Needs a funded testnet account and a `.env` at the repo root (see `.env.example`). NEAR stakes about 1 NEAR per 100 KB of contract code; after wasm optimisation the four contracts are about 760 KB, so budget roughly 10 testnet NEAR. The owner account hosts the game contract. The two tokens and the pool each get a fresh implicit account funded by the script (keys go to the gitignored `keeper/.deploy-keys.json`).
@@ -409,6 +499,8 @@ The keeper's resolver (`pnpm resolve:watch`) only matters for the older auto-bat
 
 ## Where Rhea data is used
 
+This is for the NEAR game. The Solana version reads [Meteora](#yield-decks-and-match-bets) instead.
+
 A one-shot keeper (`keeper/`) reads NEAR mainnet and writes `shared/rate-sources.json` and `shared/liquidity-source.json`. It runs on demand, so these are snapshots, not a live feed.
 
 | Use | Rhea source |
@@ -430,10 +522,15 @@ A one-shot keeper (`keeper/`) reads NEAR mainnet and writes `shared/rate-sources
 | `near/game` | The game contract. `duel.rs` (duels), `collection.rs` (packs and ownership), `engine.rs` (auto-battle), `elo.rs`, `svg.rs`, `lib.rs` |
 | `near/ft` | NEP-141 test token with a 24h `claim`; deployed twice as tUSD and tNEAR |
 | `near/pool` | tUSD/tNEAR pool |
+| `solana/programs/duel` | The Solana program: `engine.rs` (duel rules), `collection.rs` (tickets, packs, decks), `season.rs` (White Flare), `vault.rs` (yield decks and bets), `lib.rs` (instructions) |
+| `solana/tests-rollup` | Tests that run Solana and the rollup in one process |
+| `solana/scripts` | Devnet deploy script and generators for card data and test games |
 | `keeper/` | Rhea reader, deploy script, resolver, the e2e scripts (`e2e.ts`, `e2e-duel.ts`, `e2e-packs.ts`, `e2e-season.ts`) and the season setup scripts (`set-season.ts`, `set-rwa-stock.ts`, `set-rwa-rare.ts`, `set-nft-config.ts`) |
-| `app/app` | Pages: `/` menu and practice, `/play`, `/match/[id]`, `/decks`, `/decks/build`, `/arcade`, `/market`, `/packs`, `/collection`, `/deposit`, `/withdraw`, `/pool`, `/arena`, `/leaderboard` |
+| `app/app` | Pages: `/` menu and practice, `/play`, `/match/[id]`, `/decks`, `/decks/build`, `/arcade`, `/market`, `/packs`, `/collection`, `/deposit`, `/withdraw`, `/pool`, `/arena`, `/leaderboard`. The Solana pages are under `/solana` |
 | `app/components/game` | The battle screen (`OnlineBattle`, shared by online duels and practice), `PracticeBattle`, `ReplayBattle`, `SettingsSheet`, `DeckCarousel`, `CreatureCard`, `PackRoom`, `Arcade` (Stacker and Claw), `Market`, `GradedCards`, `SeasonCollection` |
-| `app/lib` | `wallet.tsx` (wallet and quick play), `session-core.ts`, `game/duelEngine.ts` (the local engine), `game/duelView.ts` (replay), `game/useCollection.ts`, `game/arcade.ts` (tickets), `game/rwa.ts` and `game/rwa-catalog.json` (the 23 real cards), `solana/` (graded-card listings, NEAR Intents client, mainnet wallet) |
+| `app/lib` | `wallet.tsx` (wallet and quick play), `session-core.ts`, `game/duelEngine.ts` (the local engine), `game/duelView.ts` (replay), `game/useCollection.ts`, `game/arcade.ts` (tickets), `game/rwa.ts` and `game/rwa-catalog.json` (the 23 real cards), `solana/` (graded-card listings, NEAR Intents client, mainnet wallet), `rollup/` (the Solana game: program client, matches, season, yield decks, bets, Meteora rates) |
+| `app/components/solana` | Solana wallet, match screen and card state. `app/lib/game/chain.tsx` lists what the shared screens need from either chain |
+| `app/scripts` | Includes the Solana scripts: `yield.ts` (rates and vault), `season-setup.ts`, `e2e-rollup.ts` |
 | `app/public/cards/wf-token` | Photos of the 23 White Flare cards and the pack cover |
 | `shared/` | Card data, engine rulings, Rhea data, addresses |
 | `docs/screenshots` | The images in this README |
@@ -446,6 +543,10 @@ A one-shot keeper (`keeper/`) reads NEAR mainnet and writes `shared/rate-sources
 | Duel engine (TS) | `cd app && pnpm test:duel` | 10 tests mirroring the contract's duel tests, plus the computer playing every matchup |
 | Practice (old) | `cd app && pnpm test:game` | 6 tests of the earlier practice simulation |
 | Types | `cd app && pnpm typecheck` | The whole app |
+| Solana, program | `cd solana && cargo test -p duel` | 23 tests: rules, ratings, packs, season and vault math, and 270 recorded games that must match the app's engine |
+| Solana, both ledgers | `cd solana && cargo +stable test --manifest-path tests-rollup/Cargo.toml` | 30 tests: full matches, White Flare, yield decks, and match bets (win, draw, cancel, missed seat). First build the program and fetch Metaplex Core, as in [ARCHITECTURE.md](solana/ARCHITECTURE.md#commands) |
+| Solana, client | `cd app && pnpm test:rollup-client` | 10 tests: the app's instructions and accounts match the program's IDL, bets, and Meteora readings |
+| Live, Solana | `cd app && pnpm e2e:rollup` | A real match on devnet, with timings |
 | Live, duel | `cd keeper && pnpm e2e:duel` | A full duel on testnet signed only by session keys, and the key refused for other methods |
 | Live, packs | `cd keeper && pnpm e2e:packs` | Earns a free Pack Ticket, opens a trial pack with it, checks the unlock, and that unowned cards are refused |
 | Live, season | `cd keeper && CONSUME_STOCK=1 pnpm e2e:season` | A paid claw play, its result, and a season pack minting one real card as an NFT (uses up one card from the stock) |
@@ -468,15 +569,17 @@ A one-shot keeper (`keeper/`) reads NEAR mainnet and writes `shared/rate-sources
 | Contracts | [near-sdk-rs](https://github.com/near/near-sdk-rs) 5.5, `sha3` |
 | App | [Next.js](https://nextjs.org) 14, React 18, [three.js](https://threejs.org) (pack and card scenes), [Phaser](https://phaser.io), [lucide-react](https://lucide.dev) icons, Google Fonts (Lilita One, Inter) |
 | NEAR | [`@hot-labs/near-connect`](https://github.com/hot-dao/near-selector) (wallets), [`near-api-js`](https://github.com/near/near-api-js) and `@near-js/transactions` (session keys, keeper), [NEAR Intents](https://docs.near-intents.org) 1Click API |
-| Data | [Rhea](https://rhea.finance) pools (yield rates), [Collector Crypt](https://collectorcrypt.com) and [Magic Eden](https://magiceden.io) public listing APIs |
+| Solana | [Anchor](https://www.anchor-lang.com), [MagicBlock](https://www.magicblock.xyz) `ephemeral-rollups-sdk` and VRF, [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core), `@solana/web3.js` and Solana wallet adapter |
+| Data | [Rhea](https://rhea.finance) pools (yield rates), [Meteora](https://www.meteora.ag) pools (Solana yield rates), [Collector Crypt](https://collectorcrypt.com) and [Magic Eden](https://magiceden.io) public listing APIs |
 | Tooling | pnpm workspaces, TypeScript, `tsx`, `binaryen` (wasm optimisation), Playwright (screenshots) |
 
 ## Credits
 
 - Game rules and card data: [`shared/engine-rules.md`](shared/engine-rules.md) and [`shared/cards.json`](shared/cards.json).
-- Yield and price data: [Rhea](https://rhea.finance) pools on NEAR mainnet.
+- Yield and price data: [Rhea](https://rhea.finance) pools on NEAR mainnet, and [Meteora](https://www.meteora.ag) pools on Solana mainnet for the Solana version.
 - Graded card listings: [Collector Crypt](https://collectorcrypt.com) and [Magic Eden](https://magiceden.io). Cross-chain payment: [NEAR Intents](https://docs.near-intents.org).
 - Wallet connection: [`@hot-labs/near-connect`](https://github.com/hot-dao/near-selector). Contracts built on [near-sdk-rs](https://github.com/near/near-sdk-rs).
+- Solana version: [MagicBlock](https://www.magicblock.xyz) Ephemeral Rollups and VRF, [Anchor](https://www.anchor-lang.com) and [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core).
 
 ## License
 
