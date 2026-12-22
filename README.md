@@ -343,7 +343,7 @@ Contract changes are made so existing state keeps loading: new data goes in new 
 
 ### Solana version
 
-A separate Solana devnet version of the duel lives in [`solana/`](solana/ARCHITECTURE.md) and at `/solana` in the app. Matches run on a MagicBlock Ephemeral Rollup: one wallet approval, then free moves with no pop-ups. It also has friend challenges, the arcade, packs, the collection, custom decks and the market. It does not use the NEAR contracts.
+A separate Solana devnet version of the duel lives in [`solana/`](solana/ARCHITECTURE.md) and at `/solana` in the app. Matches run on a MagicBlock Ephemeral Rollup: one wallet approval, then free moves with no pop-ups. It also has friend challenges, the arcade, packs, the collection, custom decks and the market. The 23 White Flare cards are minted there again as Solana NFTs, and those are the claim to the physical cards. It does not use the NEAR contracts.
 
 ## Live contracts (NEAR testnet)
 

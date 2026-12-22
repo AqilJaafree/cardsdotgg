@@ -50,7 +50,6 @@ sequenceDiagram
 Ratings, cards and tickets are separate from the NEAR ones. Not in this version:
 
 - **Coins, bets, yield and swaps.** There is no test token or yield source here.
-- **The White Flare season, Season Tickets and the Claw.** Those are 23 real cards, each already issued once on NEAR. Issuing them here too would give two people a claim to one card.
 - **Buying graded cards in the app.** The market links to the seller's page.
 
 ## Cards, tickets and packs
@@ -61,6 +60,20 @@ The same rules as NEAR. Each arcade play gives a Pack Ticket, up to 3 per UTC da
 
 A lobby or join copies the player's saved deck into the duel, so changing a deck never affects a match in progress. A friend challenge is a lobby that only one address can join.
 
+## White Flare: real cards as NFTs
+
+All 23 physical cards are minted on Solana, including the ones already pulled on NEAR testnet. **The Solana NFT is the claim to the physical card.** A NEAR testnet token for the same card no longer is. The NEAR season is a separate contract and keeps running until its owner closes it.
+
+Each card is one [Metaplex Core](https://www.metaplex.com/docs/smart-contracts/core) NFT, so it shows up in wallets and can be sent or sold like any other.
+
+1. **Setup, once.** `start_season` creates the NFT collection and `mint_card` mints each card into the season's vault. Only the wallet that can upgrade the program may do this. A card's address comes from its number, so it can never be minted twice, not even after it is burned.
+2. **Ticket.** The Claw is free here, once per UTC day, because there is no coin. A won play has 75% odds of a rare card and a lost one 25%.
+3. **Pack.** `open_season_pack` spends the ticket and asks for a random number. `fill_season_pack` reserves one card from what is left. If the last card went to someone else first, the ticket comes back.
+4. **Collect.** `collect_card` moves the NFT to the player's wallet. It is a second approval, because the card is not known when the pack is opened. A card that is not collected yet stays reserved.
+5. **Redeem.** `redeem_card` burns the NFT and writes a `Redemption` account naming who is owed the physical card. Shipping is not built.
+
+These are devnet test tokens. Before real claims on mainnet, this needs a limit per person (see Known limits), permanent storage for the metadata, a shipping process and a security review.
+
 ## Which chain runs what
 
 | Instruction | Runs on | Signed by | Purpose |
@@ -69,6 +82,10 @@ A lobby or join copies the player's saved deck into the duel, so changing a deck
 | `earn_ticket`, `save_deck` | Solana | Player wallet | Claim a free ticket, save a custom deck |
 | `open_pack`, `retry_pack` | Solana | Player wallet | Spend a ticket and ask for the random number |
 | `fill_pack` | Solana | VRF oracle only | Put the cards in the pack |
+| `start_season`, `mint_card`, `set_season_window` | Solana | Program owner | Set up the White Flare season |
+| `play_claw`, `open_season_pack`, `retry_season_pack` | Solana | Player wallet | Get and spend a Season Ticket |
+| `fill_season_pack` | Solana | VRF oracle only | Reserve a random card |
+| `collect_card`, `redeem_card` | Solana | Player wallet | Take the NFT, or burn it for the physical card |
 | `ping` | Rollup | Host session key | Show that the host is still there |
 | `join_duel` | Rollup | Guest wallet | Take the seat and register a session key |
 | `play_turn` | Rollup | Session key | Send a whole turn and ask for the roll |
@@ -84,6 +101,10 @@ A lobby or join copies the player's saved deck into the duel, so changing a deck
 | `Duel` | `duel`, host, host session key | Rollup during the match | Players, session keys, the whole game, the move log |
 | `Profile` | `profile`, player | Solana, never delegated | Rating, wins, losses, draws |
 | `Player` | `player`, player | Solana, never delegated | Unlocked cards, tickets, saved decks |
+| `Season` | `season` | Solana | The season window and stock. Owns the cards still in packs |
+| `Pass` | `pass`, player | Solana | Season Tickets and the card waiting to be collected |
+| Card, collection | `card`, number / `collection` | Solana, owned by Metaplex Core | The NFTs |
+| `Redemption` | `redeem`, number | Solana | Who is owed a physical card |
 | Treasury | `treasury` | Solana | The host's deposit for a new guest's profile |
 
 One match writes one account, so matches never wait for each other. Profiles stay on Solana, so a player's rating is never locked inside a match.
@@ -148,6 +169,7 @@ Run `pnpm e2e:rollup` in `app/` to measure it again.
 - If the host leaves a lobby without cancelling, their rent stays in it until they cancel it.
 - Players with two wallets can play themselves to raise a rating. Do not attach prizes to ratings without a check for this.
 - The arcade game runs in the browser, so the program cannot check that it was played. The daily limit is what holds tickets back, and a player can use more wallets.
+- The Claw limit is per wallet too, so one person with 23 wallets could empty the season for the price of network fees.
 - After an upgrade, a rollup can run the old program for a few minutes. Matches opened there fail until it catches up.
 
 ## Versions
@@ -165,12 +187,15 @@ Program: `GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs`
 anchor build --ignore-keys                                    # program and IDL
 cargo build-sbf --tools-version v1.54 --arch v3               # the file devnet accepts, always last
 cargo test -p duel                                            # rules, and parity with the app's engine
-cargo +stable test --manifest-path tests-rollup/Cargo.toml    # full matches on an in-process rollup
+solana program dump -u devnet CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d target/deploy/mpl_core.so   # once, for the season tests
+cargo +stable test --manifest-path tests-rollup/Cargo.toml    # full matches and the season, in one process
 node scripts/deploy.mjs                                       # deploy or upgrade on devnet
 
 # app/
 pnpm test:rollup-client   # the page's client matches the program
 pnpm e2e:rollup           # a real match on devnet, with timings
+pnpm season:metadata      # write the NFT metadata, then commit and push it
+pnpm season:setup         # start the season and mint the 23 cards (devnet, program owner)
 pnpm dev                  # then open /solana
 ```
 
