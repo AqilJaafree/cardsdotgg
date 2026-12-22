@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey } from "@solana/web3.js";
 import { ConnectButtons } from "./ConnectButtons";
+import { useSigner } from "./useSigner";
 import { SettingsSheet } from "@/components/game/SettingsSheet";
 import type { MatchJson } from "@/lib/contracts";
 import { nearestRegions, openLobbies, type Lobby, type Region } from "@/lib/rollup/match";
@@ -23,8 +24,8 @@ export type Before = { me: string; lobbies: Lobby[]; play: ReturnType<typeof use
 export default function MatchScreen({ card = false, children }: { card?: boolean; children: (b: Before) => ReactNode }) {
   const router = useRouter();
   const { connection } = useConnection();
-  const { publicKey: me, signTransaction, disconnect } = useWallet();
-  const game = useRollupDuel(connection, me, signTransaction);
+  const { publicKey: me, disconnect } = useWallet();
+  const game = useRollupDuel(connection, me, useSigner());
   const [region, setRegion] = useState<Region>();
   const [profile, setProfile] = useState<Profile | null>();
   const [lobbies, setLobbies] = useState<Lobby[]>([]);
