@@ -1,7 +1,7 @@
 //! The whole match on both ledgers in one process: create and delegate on Solana, play on the rollup with VRF
 //! callbacks, then settle back on Solana. Loads the compiled program, so run `anchor build --ignore-keys` first.
 use anchor_lang::{prelude::Pubkey, AccountDeserialize, InstructionData, ToAccountMetas};
-use duel::{accounts as acc, collection::Player, engine::*, instruction as ix, state::*, DuelError, DUEL_SEED, PLAYER_SEED, LOBBY_SECS, ORACLE_SECS, PROFILE_SEED, RETRY_SECS, TREASURY_SEED, TURN_SECS};
+use duel::{accounts as acc, collection::Player, engine::*, instruction as ix, state::*, DuelError, BET_SEED, DUEL_SEED, PLAYER_SEED, LOBBY_SECS, ORACLE_SECS, PROFILE_SEED, RETRY_SECS, TREASURY_SEED, TURN_SECS, VAULT_SEED};
 use ephemeral_rollups_sdk::{consts::*, pda::*, vrf::consts::*};
 use magicsvm::{MagicSVM, TransactionTarget, TransactionTarget::*};
 use solana_address::Address;
@@ -30,6 +30,9 @@ fn profile_of(p: Pubkey) -> Pubkey {
 }
 fn player_of(p: Pubkey) -> Pubkey {
     pda(&[PLAYER_SEED, p.as_ref()])
+}
+fn bet_of(p: Pubkey) -> Pubkey {
+    pda(&[BET_SEED, p.as_ref(), &[0]])
 }
 fn call(data: impl InstructionData, accounts: impl ToAccountMetas) -> Instruction {
     let accounts = accounts.to_account_metas(None).into_iter();
@@ -103,7 +106,7 @@ impl World {
     }
 
     fn join_ix(&self, guest: &Keypair, deck: u8, custom: bool) -> Instruction {
-        let accounts = acc::JoinDuel { player: key(guest), duel: self.duel, guest_player: custom.then(|| player_of(key(guest))) };
+        let accounts = acc::JoinDuel { player: key(guest), duel: self.duel, guest_player: custom.then(|| player_of(key(guest))), guest_bet: None };
         call(ix::JoinDuel { session: key(&self.guest_session), deck }, accounts)
     }
 
@@ -196,7 +199,7 @@ impl World {
     fn settle_ix(&self, host: Pubkey, guest: Pubkey) -> Instruction {
         call(
             ix::Settle {},
-            acc::Settle { duel: self.duel, host, host_profile: profile_of(host), guest_profile: profile_of(guest), treasury: pda(&[TREASURY_SEED]), system_program: SYSTEM },
+            acc::Settle { duel: self.duel, host, host_profile: profile_of(host), guest_profile: profile_of(guest), treasury: pda(&[TREASURY_SEED]), system_program: SYSTEM, host_bet: bet_of(host), guest_bet: bet_of(guest), vault: pda(&[VAULT_SEED]) },
         )
     }
 

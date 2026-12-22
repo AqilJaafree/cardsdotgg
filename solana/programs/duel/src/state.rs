@@ -27,6 +27,15 @@ pub struct Duel {
     pub guest_session: Pubkey,
     /// Lamports the host left in the treasury to open the guest's profile. Returned if it is not needed.
     pub deposit: u64,
+    /// Both players bet on this match, so `settle` moves the stakes. Otherwise it gives them back.
+    pub bet: bool,
+    /// Which of their yield decks each player staked, and how much (0 = none).
+    pub host_slot: u8,
+    pub guest_slot: u8,
+    pub host_stake: u64,
+    pub guest_stake: u64,
+    /// When the host's stake was locked.
+    pub bet_at: i64,
     pub game: Game,
 }
 

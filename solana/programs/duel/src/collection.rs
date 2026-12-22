@@ -128,7 +128,7 @@ mod tests {
     /// The app reads both accounts by hand: `DUEL_SIZE` and `decodePlayer` in app/lib/rollup/program.ts.
     #[test]
     fn account_sizes_match_the_app() {
-        assert_eq!((8 + crate::state::Duel::INIT_SPACE, 8 + Player::INIT_SPACE), (1494, 140));
+        assert_eq!((8 + crate::state::Duel::INIT_SPACE, 8 + Player::INIT_SPACE), (1521, 140));
     }
 
     #[test]

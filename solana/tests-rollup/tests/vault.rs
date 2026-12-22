@@ -1,7 +1,7 @@
 //! Yield decks with the real token program: free coins, deposit, earn, collect, cash out. Needs the compiled program.
 use anchor_lang::{prelude::Pubkey, AccountDeserialize, InstructionData, ToAccountMetas};
 use anchor_spl::{associated_token::{self, get_associated_token_address}, token::{self, TokenAccount}};
-use duel::{accounts as acc, instruction as ix, vault::*, DuelError, CLAIM_SEED, COIN_SEED, POT_SEED, VAULT_SEED, YIELD_SEED};
+use duel::{accounts as acc, instruction as ix, vault::*, DuelError, BET_SEED, CLAIM_SEED, COIN_SEED, POT_SEED, VAULT_SEED, YIELD_SEED};
 use magicsvm::{MagicSVM, TransactionTarget::Base};
 use solana_address::Address;
 use solana_clock::Clock;
@@ -37,6 +37,9 @@ fn pot() -> Pubkey {
 }
 fn deck(owner: &Keypair, slot: u8) -> Pubkey {
     pda(&[YIELD_SEED, key(owner).as_ref(), &[slot]])
+}
+fn bet(owner: &Keypair, slot: u8) -> Pubkey {
+    pda(&[BET_SEED, key(owner).as_ref(), &[slot]])
 }
 fn wallet(p: &Keypair) -> Pubkey {
     get_associated_token_address(&key(p), &coin())
@@ -125,11 +128,11 @@ impl World {
     }
     /// `p` signs and is paid; `of` is the deck they name.
     fn collect(&mut self, p: &Keypair, of: Pubkey) -> Result<u64, String> {
-        let a = acc::CollectYield { player: key(p), deck: of, vault: vault(), coin: coin(), pot: pot(), wallet: wallet(p), token_program: token::ID, associated_token_program: associated_token::ID, system_program: SYSTEM };
+        let a = acc::CollectYield { player: key(p), deck: of, vault: vault(), coin: coin(), pot: pot(), wallet: wallet(p), bet: bet(p, 0), token_program: token::ID, associated_token_program: associated_token::ID, system_program: SYSTEM };
         self.send(p, call(ix::CollectYield { _slot: 0 }, a))
     }
     fn cash_out(&mut self, p: &Keypair, of: Pubkey, slot: u8) -> Result<u64, String> {
-        let a = acc::CashOut { player: key(p), deck: of, vault: vault(), coin: coin(), pot: pot(), wallet: wallet(p), token_program: token::ID, associated_token_program: associated_token::ID, system_program: SYSTEM };
+        let a = acc::CashOut { player: key(p), deck: of, vault: vault(), coin: coin(), pot: pot(), wallet: wallet(p), bet: bet(p, slot), token_program: token::ID, associated_token_program: associated_token::ID, system_program: SYSTEM };
         self.send(p, call(ix::CashOut { _slot: slot }, a))
     }
     fn read<T: AccountDeserialize>(&self, at: Pubkey) -> T {

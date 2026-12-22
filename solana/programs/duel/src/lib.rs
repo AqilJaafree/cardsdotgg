@@ -31,7 +31,7 @@ use collection::Player;
 use engine::{Game, Lineup, Refusal, DECKS, DRAW, NONE};
 use season::{Pass, Redemption, Season, NO_CARD, TOTAL};
 use state::*;
-use vault::{Claim, Vault, YieldDeck};
+use vault::{Bet, Claim, Vault, YieldDeck};
 
 declare_id!("GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs");
 
@@ -49,6 +49,7 @@ pub const COIN_SEED: &[u8] = b"tusd";
 pub const POT_SEED: &[u8] = b"pot";
 pub const CLAIM_SEED: &[u8] = b"claim";
 pub const YIELD_SEED: &[u8] = b"yield";
+pub const BET_SEED: &[u8] = b"bet";
 
 /// The mover loses after this much silence. Moves take well under a second, so this is thinking time.
 pub const TURN_SECS: i64 = 60;
@@ -106,9 +107,43 @@ pub mod duel {
             guest: rival,
             guest_session: Pubkey::default(),
             deposit,
+            bet: false,
+            host_slot: 0,
+            guest_slot: 0,
+            host_stake: 0,
+            guest_stake: 0,
+            bet_at: 0,
             // The guest's side is a placeholder until they join.
             game: Game::new(lineup, lineup),
         });
+        Ok(())
+    }
+
+    /// Solana. Stake one of the host's yield decks on the lobby. Goes between `create_duel` and `delegate_duel`.
+    pub fn host_bet(ctx: Context<HostBet>, slot: u8) -> Result<()> {
+        let (now, a) = (Clock::get()?.unix_timestamp, &mut *ctx.accounts);
+        require!(a.duel.status == OPEN && a.duel.host == a.player.key(), DuelError::WrongStatus);
+        require!(a.duel.host_stake == 0, DuelError::BetActive);
+        a.bet.place(&mut a.vault, &mut a.deck, a.duel.key(), now)?;
+        (a.duel.host_slot, a.duel.host_stake, a.duel.bet_at) = (slot, a.bet.stake, now);
+        Ok(())
+    }
+
+    /// Solana. Stake one of the guest's yield decks on a lobby, just before joining it on the rollup.
+    pub fn guest_bet(ctx: Context<GuestBet>, _slot: u8) -> Result<()> {
+        let (now, a) = (Clock::get()?.unix_timestamp, &mut *ctx.accounts);
+        require!(!a.duel.data_is_empty(), DuelError::WrongStatus);
+        a.bet.place(&mut a.vault, &mut a.deck, a.duel.key(), now)
+    }
+
+    /// Solana. Take back a stake that `settle` will not: the duel is gone (this player never got the seat), or it has
+    /// not come back for longer than any match can last.
+    pub fn release_bet(ctx: Context<ReleaseBet>, _slot: u8) -> Result<()> {
+        let bet = &mut ctx.accounts.bet;
+        require!(bet.stake > 0, DuelError::WrongStatus);
+        let gone = ctx.accounts.duel.data_is_empty();
+        require!(gone || Clock::get()?.unix_timestamp - bet.at >= vault::BET_SECS, DuelError::BetActive);
+        bet.release();
         Ok(())
     }
 
@@ -146,6 +181,12 @@ pub mod duel {
         duel.guest = guest;
         duel.guest_session = session;
         duel.last_move_at = now;
+        if let Some(bet) = &ctx.accounts.guest_bet {
+            // The rollup reads the bet from Solana. A copy from before it was placed is refused, and the app tries again.
+            require!(bet.player == guest && bet.duel == duel.key() && bet.stake > 0 && now - bet.at <= vault::JOIN_SECS, DuelError::BetNotReady);
+            (duel.guest_slot, duel.guest_stake) = (bet.slot, bet.stake);
+            duel.bet = duel.host_stake > 0 && now - duel.bet_at <= vault::JOIN_SECS;
+        }
         let s = &duel.game.sides[0];
         let host = Lineup { deck: s.deck, cards: s.cards, art: s.art };
         duel.game = Game::new(host, lineup);
@@ -243,10 +284,13 @@ pub mod duel {
                 meta(profile_address(&duel.guest), true),
                 meta(Pubkey::find_program_address(&[TREASURY_SEED], &crate::ID).0, true),
                 meta(system_program::ID, false),
+                meta(bet_address(&duel.host, duel.host_slot), true),
+                meta(bet_address(&duel.guest, duel.guest_slot), true),
+                meta(Pubkey::find_program_address(&[VAULT_SEED], &crate::ID).0, true),
             ],
             args: ActionArgs::new(anchor_lang::InstructionData::data(&crate::instruction::Settle {})),
             escrow_authority: ctx.accounts.payer.to_account_info(),
-            compute_units: 100_000,
+            compute_units: 200_000,
         };
         MagicIntentBundleBuilder::new(
             ctx.accounts.payer.to_account_info(),
@@ -259,7 +303,7 @@ pub mod duel {
         Ok(())
     }
 
-    /// Solana. Update both ratings, return the host's rent and close the duel.
+    /// Solana. Update both ratings, move the stakes, return the host's rent and close the duel.
     ///
     /// Open to anyone on purpose. Every effect comes from the duel account, which only this program can write, and the
     /// duel closes, so it works exactly once. If the automatic run is dropped, any wallet can send it instead.
@@ -297,7 +341,7 @@ pub mod duel {
                 &[treasury_seeds],
             )?;
         }
-        Ok(())
+        ctx.accounts.settle_bets()
     }
 
     /// Solana. A free arcade play: one Pack Ticket, up to three a day. Opens the player's card account the first time.
@@ -480,7 +524,15 @@ pub mod duel {
     pub fn collect_yield(ctx: Context<CollectYield>, _slot: u8) -> Result<()> {
         let a = &mut *ctx.accounts;
         let rewards = a.vault.take_rewards(&mut a.deck, Clock::get()?.unix_timestamp);
-        pay_coins(&a.token_program, &a.coin, &a.pot, &a.wallet, &a.vault, ctx.bumps.vault, rewards)
+        let winnings = match read_bet(&a.bet)? {
+            Some(mut bet) => {
+                let balance = std::mem::take(&mut bet.balance);
+                write_bet(&a.bet, &bet)?;
+                balance
+            }
+            None => 0,
+        };
+        pay_coins(&a.token_program, &a.coin, &a.pot, &a.wallet, &a.vault, ctx.bumps.vault, rewards + winnings)
     }
 
     /// Solana. Close a deck: its coins and rewards go back to the owner.
@@ -488,7 +540,27 @@ pub mod duel {
         let a = &mut *ctx.accounts;
         let rewards = a.vault.take_rewards(&mut a.deck, Clock::get()?.unix_timestamp);
         a.vault.principal -= a.deck.principal;
-        pay_coins(&a.token_program, &a.coin, &a.pot, &a.wallet, &a.vault, ctx.bumps.vault, a.deck.principal + rewards)
+        let mut total = a.deck.principal + rewards;
+        if let Some(bet) = read_bet(&a.bet)? {
+            require!(bet.stake == 0, DuelError::BetActive);
+            total += bet.balance;
+            // Close the battle wallet with the deck.
+            let info = a.bet.to_account_info();
+            a.player.add_lamports(info.lamports())?;
+            info.sub_lamports(info.lamports())?;
+            info.assign(&system_program::ID);
+            info.resize(0)?;
+        }
+        pay_coins(&a.token_program, &a.coin, &a.pot, &a.wallet, &a.vault, ctx.bumps.vault, total)
+    }
+
+    /// Solana. Move reserve coins into a deck's battle wallet, so it can bet before it has earned enough. For demos.
+    pub fn seed_bet(ctx: Context<SeedBet>, slot: u8, amount: u64) -> Result<()> {
+        let a = &mut *ctx.accounts;
+        a.vault.reserve = a.vault.reserve.checked_sub(amount).ok_or(DuelError::NotEnoughRewards)?;
+        (a.bet.player, a.bet.slot) = (a.deck.owner, slot);
+        a.bet.balance += amount;
+        Ok(())
     }
 }
 
@@ -500,6 +572,49 @@ impl Profile {
             elo::LOSS => self.losses += 1,
             _ => self.draws += 1,
         }
+    }
+}
+
+fn bet_address(player: &Pubkey, slot: u8) -> Pubkey {
+    Pubkey::find_program_address(&[BET_SEED, player.as_ref(), &[slot]], &crate::ID).0
+}
+/// The battle wallet at an address that was checked by its seeds, or `None` if the deck never had one.
+fn read_bet(info: &AccountInfo) -> Result<Option<Bet>> {
+    if info.owner != &crate::ID {
+        return Ok(None);
+    }
+    Ok(Some(Bet::try_deserialize(&mut &info.try_borrow_data()?[..])?))
+}
+fn write_bet(info: &AccountInfo, bet: &Bet) -> Result<()> {
+    bet.try_serialize(&mut &mut info.try_borrow_mut_data()?[..])
+}
+
+impl<'info> Settle<'info> {
+    /// Only touches stakes that are still locked to this duel, so a missing one can never stop the match from settling.
+    fn settle_bets(&mut self) -> Result<()> {
+        let (duel, id) = (&self.duel, self.duel.key());
+        let locked = |info: &AccountInfo, stake: u64| -> Result<Option<Bet>> {
+            Ok(if stake == 0 { None } else { read_bet(info)?.filter(|b| b.duel == id && b.stake > 0) })
+        };
+        let (mut host, mut guest) = (locked(&self.host_bet, duel.host_stake)?, locked(&self.guest_bet, duel.guest_stake)?);
+        let won = duel.bet && duel.status == FINISHED;
+        let cut = match (&mut host, &mut guest) {
+            (Some(h), Some(g)) if won && duel.game.winner == 0 => h.win_from(g),
+            (Some(h), Some(g)) if won && duel.game.winner == 1 => g.win_from(h),
+            _ => 0,
+        };
+        for (info, bet) in [(&self.host_bet, &mut host), (&self.guest_bet, &mut guest)] {
+            if let Some(bet) = bet {
+                bet.release(); // a draw, a cancelled lobby or a match for rank only. After a win nothing is left to release.
+                write_bet(info, bet)?;
+            }
+        }
+        if cut > 0 {
+            let mut vault = Vault::try_deserialize(&mut &self.vault.try_borrow_data()?[..])?;
+            vault.reserve += cut;
+            vault.try_serialize(&mut &mut self.vault.try_borrow_mut_data()?[..])?;
+        }
+        Ok(())
     }
 }
 
@@ -628,6 +743,8 @@ pub struct JoinDuel<'info> {
     /// The guest's cards, only needed to play a custom deck. The rollup reads them from Solana.
     #[account(seeds = [PLAYER_SEED, player.key().as_ref()], bump)]
     pub guest_player: Option<Box<Account<'info, Player>>>,
+    /// The guest's bet on this duel, if they placed one. Read from Solana too.
+    pub guest_bet: Option<Box<Account<'info, Bet>>>,
 }
 
 #[derive(Accounts)]
@@ -871,6 +988,9 @@ pub struct CollectYield<'info> {
     pub pot: Box<Account<'info, TokenAccount>>,
     #[account(init_if_needed, payer = player, associated_token::mint = coin, associated_token::authority = player)]
     pub wallet: Box<Account<'info, TokenAccount>>,
+    /// CHECK: pinned by seeds; may not exist.
+    #[account(mut, seeds = [BET_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub bet: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
     pub system_program: Program<'info, System>,
@@ -891,8 +1011,70 @@ pub struct CashOut<'info> {
     pub pot: Box<Account<'info, TokenAccount>>,
     #[account(init_if_needed, payer = player, associated_token::mint = coin, associated_token::authority = player)]
     pub wallet: Box<Account<'info, TokenAccount>>,
+    /// CHECK: pinned by seeds; may not exist.
+    #[account(mut, seeds = [BET_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub bet: UncheckedAccount<'info>,
     pub token_program: Program<'info, Token>,
     pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct HostBet<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut)]
+    pub duel: Box<Account<'info, Duel>>,
+    #[account(mut, seeds = [YIELD_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub deck: Box<Account<'info, YieldDeck>>,
+    #[account(init_if_needed, payer = player, space = 8 + Bet::INIT_SPACE, seeds = [BET_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub bet: Box<Account<'info, Bet>>,
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct GuestBet<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    /// CHECK: only its address is used. `join_duel` compares it with the duel being joined.
+    pub duel: UncheckedAccount<'info>,
+    #[account(mut, seeds = [YIELD_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub deck: Box<Account<'info, YieldDeck>>,
+    #[account(init_if_needed, payer = player, space = 8 + Bet::INIT_SPACE, seeds = [BET_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub bet: Box<Account<'info, Bet>>,
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct ReleaseBet<'info> {
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [BET_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub bet: Box<Account<'info, Bet>>,
+    /// CHECK: only tells whether the duel still exists.
+    #[account(address = bet.duel)]
+    pub duel: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct SeedBet<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    /// CHECK: the deck's owner, checked by the deck's seeds.
+    pub player: UncheckedAccount<'info>,
+    #[account(seeds = [YIELD_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub deck: Box<Account<'info, YieldDeck>>,
+    #[account(init_if_needed, payer = authority, space = 8 + Bet::INIT_SPACE, seeds = [BET_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub bet: Box<Account<'info, Bet>>,
+    #[account(mut, seeds = [VAULT_SEED], bump, has_one = authority @ DuelError::NotTheOwner)]
+    pub vault: Box<Account<'info, Vault>>,
     pub system_program: Program<'info, System>,
 }
 
@@ -943,6 +1125,15 @@ pub struct Settle<'info> {
     #[account(mut, seeds = [TREASURY_SEED], bump)]
     pub treasury: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
+    /// CHECK: pinned by seeds; may not exist.
+    #[account(mut, seeds = [BET_SEED, duel.host.as_ref(), &[duel.host_slot]], bump)]
+    pub host_bet: UncheckedAccount<'info>,
+    /// CHECK: pinned by seeds; may not exist.
+    #[account(mut, seeds = [BET_SEED, duel.guest.as_ref(), &[duel.guest_slot]], bump)]
+    pub guest_bet: UncheckedAccount<'info>,
+    /// CHECK: pinned by seeds. Only read when a stake was won.
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: UncheckedAccount<'info>,
 }
 
 #[error_code]
@@ -1009,6 +1200,12 @@ pub enum DuelError {
     ClaimedToday,
     #[msg("A deck needs at least 10 tUSD")]
     DepositTooSmall,
+    #[msg("That deck is in a bet")]
+    BetActive,
+    #[msg("That deck has not earned enough to bet")]
+    NotEnoughRewards,
+    #[msg("The bet is not visible on the rollup yet")]
+    BetNotReady,
 }
 
 impl From<Refusal> for DuelError {

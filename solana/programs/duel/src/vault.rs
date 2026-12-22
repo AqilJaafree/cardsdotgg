@@ -3,7 +3,11 @@
 //! The same rules as the vault in near/game/src/lib.rs. The rates are read from Meteora pools on Solana mainnet by
 //! app/scripts/yield.ts. The coins never leave this program: rewards are paid from a reserve the owner filled.
 //!
-//! tUSD held in the pot = `reserve` + `principal`. Rewards only ever come out of `reserve`, so they cannot touch deposits.
+//! tUSD held in the pot = `reserve` + `principal` + every `Bet`'s `balance` and `stake`. Rewards only ever come out of
+//! `reserve`, so they cannot touch deposits.
+//!
+//! Match bets: each player stakes 0.1% of their deposit, out of its rewards. Both stakes are locked here, on Solana,
+//! before the match starts on the rollup, and `settle` moves them when it is over.
 use crate::DuelError;
 use anchor_lang::prelude::*;
 
@@ -17,6 +21,13 @@ pub const MAX_DECKS: u8 = 5;
 pub const MAX_BPS: u16 = 5_000;
 /// The furthest one update can move a rate, so one bad reading does little harm.
 pub const STEP_BPS: u16 = 200;
+/// The winner gets the loser's stake less this share, which goes back to the reserve.
+pub const CUT_PERCENT: u64 = 5;
+/// Both bets must be this fresh when the guest sits down.
+pub const JOIN_SECS: i64 = 3_600;
+/// A bet whose duel never came back can be taken back after this. Longer than `JOIN_SECS` plus the longest match there
+/// can be (64 turns, each with a full turn timer and a full oracle timeout), so a loser cannot use it to get away.
+pub const BET_SECS: i64 = 6 * 3_600;
 const YEAR_BPS: u128 = 10_000 * 365 * 86_400;
 
 #[account]
@@ -77,6 +88,44 @@ pub struct YieldDeck {
     pub last_cumulative: u128,
     /// Rewards paid out so far.
     pub collected: u64,
+}
+
+/// A deck's battle wallet: rewards set aside for bets, and the stake of the match it is in.
+#[account]
+#[derive(InitSpace)]
+pub struct Bet {
+    pub player: Pubkey,
+    pub slot: u8,
+    /// Winnings and rewards that are not staked. Paid out with the deck's rewards.
+    pub balance: u64,
+    /// Locked until `duel` is settled. 0 = no bet.
+    pub stake: u64,
+    pub duel: Pubkey,
+    pub at: i64,
+}
+
+impl Bet {
+    /// Lock 0.1% of the deposit for `duel`. The deck's rewards so far are moved in first.
+    pub fn place(&mut self, vault: &mut Vault, deck: &mut YieldDeck, duel: Pubkey, now: i64) -> Result<()> {
+        require!(self.stake == 0, DuelError::BetActive);
+        (self.player, self.slot) = (deck.owner, deck.slot);
+        self.balance += vault.take_rewards(deck, now);
+        let stake = deck.principal / 1_000;
+        self.balance = self.balance.checked_sub(stake).ok_or(DuelError::NotEnoughRewards)?;
+        (self.stake, self.duel, self.at) = (stake, duel, now);
+        Ok(())
+    }
+    pub fn release(&mut self) {
+        self.balance += std::mem::take(&mut self.stake);
+    }
+    /// The loser's stake goes to the winner. Returns the cut.
+    pub fn win_from(&mut self, loser: &mut Bet) -> u64 {
+        let lost = std::mem::take(&mut loser.stake);
+        let cut = lost * CUT_PERCENT / 100;
+        self.release();
+        self.balance += lost - cut;
+        cut
+    }
 }
 
 /// When a wallet last took its free coins.
@@ -145,6 +194,30 @@ mod tests {
         assert_eq!((v.take_rewards(&mut d, 1_000 + YEAR), v.reserve), (7, 0));
     }
 
+    fn bet() -> Bet {
+        Bet { player: Pubkey::default(), slot: 0, balance: 0, stake: 0, duel: Pubkey::default(), at: 0 }
+    }
+
+    #[test]
+    fn a_bet_is_paid_from_rewards_and_moves_to_the_winner() {
+        let mut v = vault([5_000; 3]);
+        let (mut da, mut db) = (deck(&v, 0, 100_000_000, 1_000), deck(&v, 1, 500_000_000, 1_000));
+        let (mut a, mut b, d, later) = (bet(), bet(), Pubkey::new_unique(), 1_000 + YEAR / 100);
+        let mut fresh = deck(&v, 0, 100_000_000, 1_000);
+        assert!(bet().place(&mut v, &mut fresh, d, 1_001).is_err(), "nothing earned yet");
+        a.place(&mut v, &mut da, d, later).unwrap();
+        b.place(&mut v, &mut db, d, later).unwrap();
+        assert_eq!((a.balance, a.stake, b.balance, b.stake), (400_000, 100_000, 2_000_000, 500_000));
+        assert!(a.place(&mut v, &mut da, d, later).is_err(), "one bet at a time");
+        assert_eq!(a.win_from(&mut b), 25_000);
+        assert_eq!((a.balance, a.stake, b.balance, b.stake), (400_000 + 100_000 + 475_000, 0, 2_000_000, 0));
+    }
+
+    #[test]
+    fn a_stuck_bet_outlasts_the_longest_match() {
+        assert!(BET_SECS > JOIN_SECS + crate::engine::MAX_TURNS as i64 * (crate::TURN_SECS + crate::ORACLE_SECS));
+    }
+
     #[test]
     fn free_coins_once_a_day() {
         let mut c = Claim { at: 0 };
@@ -156,6 +229,6 @@ mod tests {
     /// The app reads these by hand: app/lib/rollup/vault.ts.
     #[test]
     fn account_sizes_match_the_app() {
-        assert_eq!((8 + Vault::INIT_SPACE, 8 + YieldDeck::INIT_SPACE, 8 + Claim::INIT_SPACE), (150, 82, 16));
+        assert_eq!((8 + Vault::INIT_SPACE, 8 + YieldDeck::INIT_SPACE, 8 + Claim::INIT_SPACE, 8 + Bet::INIT_SPACE), (150, 82, 16, 97));
     }
 }
