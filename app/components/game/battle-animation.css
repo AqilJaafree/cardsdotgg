@@ -503,7 +503,7 @@ body:has(.game-menu) .modal-backdrop{z-index:260}
 .gs-actions > *, .gs-actions .tx { width: 100%; margin: 0; }
 .qm-card .gs-actions .cm-btn, .qm-card .gs-actions .tx button { width: 100% !important; height: 56px; font-size: 22px; letter-spacing: .04em; border-width: 4px; border-radius: 16px; }
 .qm-card .gs-actions .tx.soft button { border-width: 4px; border-radius: 16px; font-size: 22px; letter-spacing: .04em; box-shadow: 0 5px 0 #3b1d0e, inset 0 3px 0 #ffffff70; }
-.qm-card .gs-actions a.cm-play { color: #fff; text-shadow: 1px 0 0 #3b1d0e, -1px 0 0 #3b1d0e, 0 1px 0 #3b1d0e, 0 -1px 0 #3b1d0e, 0 2px 0 #3b1d0e; }
+.qm-card .gs-actions a.cm-play, .qm-card .gs-actions a.cm-packs { color: #fff; text-shadow: 1px 0 0 #3b1d0e, -1px 0 0 #3b1d0e, 0 1px 0 #3b1d0e, 0 -1px 0 #3b1d0e, 0 2px 0 #3b1d0e; }
 
 /* Online duel extras on the practice screen */
 .duel-info { margin: 0; padding: 4px 12px 8px; text-align: center; font-size: 11px; color: #f3e3c3; opacity: .85; }

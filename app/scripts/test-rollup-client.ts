@@ -1,4 +1,4 @@
-// Checks the hand-written client (lib/rollup/program.ts and season.ts) against the program's generated IDL, so the two cannot drift.
+// Checks the hand-written client (lib/rollup/program.ts, season.ts and vault.ts) against the program's generated IDL, so the two cannot drift.
 // Needs a built program: `anchor build --ignore-keys` in solana/. Run: pnpm test:rollup-client
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -6,6 +6,8 @@ import { test } from "node:test";
 import { Keypair, SystemProgram, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import * as p from "../lib/rollup/program";
 import * as w from "../lib/rollup/season";
+import { POOLS, readPool } from "../lib/rollup/meteora";
+import * as v from "../lib/rollup/vault";
 
 type Item = { name: string; discriminator: number[]; accounts: { name: string; signer?: boolean; writable?: boolean; address?: string }[] };
 const idl = JSON.parse(readFileSync(new URL("../../solana/target/idl/duel.json", import.meta.url), "utf8")) as { address: string; instructions: Item[]; accounts: Item[] };
@@ -18,6 +20,8 @@ const built: Record<string, TransactionInstruction> = {
   forfeit: p.forfeit(s, duel), claim_timeout: p.claimTimeout(s, duel), cancel_duel: p.cancelDuel(s, duel), finish_duel: p.finishDuel(s, duel), settle: p.settleDuel(duel, a, b),
   start_season: w.startSeason(a, 1, 2, "Name", "uri"), set_season_window: w.setSeasonWindow(a, 1, 2), mint_card: w.mintCard(a, 7, "Name", "uri"), play_claw: w.playClaw(a, true),
   open_season_pack: w.openSeasonPack(a), retry_season_pack: w.retrySeasonPack(a), collect_card: w.collectCard(a, 7), redeem_card: w.redeemCard(a, 7),
+  open_vault: v.openVault(a, b, [172, 3451, 5000]), fund_reserve: v.fundReserve(a, 5n), set_keeper: v.setKeeper(a, b), set_rates: v.setRates(a, [1, 2, 3]),
+  claim_coins: v.claimCoins(a), open_yield_deck: v.openYieldDeck(a, 3, 2, 10_000_000n), collect_yield: v.collectYield(a, 3), cash_out: v.cashOut(a, 3),
 };
 
 test("every instruction matches the IDL: id, discriminator, account order and flags", () => {
@@ -71,6 +75,32 @@ test("season instructions and accounts are read as the program writes them", () 
   assert.deepEqual(s.season, { start: 5, end: 9, minted: [0, 1, 2, 4], pulled: [1, 2], redeemed: [1] });
   assert.deepEqual(s.tokens.slice(0, 3).map((t) => [t.owner, t.redeemed]), [[null, false], [null, true], [b.toBase58(), false]]);
   assert.equal(s.tokens.length, 23);
+});
+
+test("yield deck instructions and accounts are read as the program writes them", () => {
+  const u64 = (n: bigint) => { const x = Buffer.alloc(8); x.writeBigUInt64LE(n); return x; };
+  const u128 = (n: bigint) => Buffer.concat([u64(n & (1n << 64n) - 1n), u64(n >> 64n)]);
+  assert.deepEqual([...built.open_yield_deck.data.subarray(8)], [3, 2, 0x80, 0x96, 0x98, 0, 0, 0, 0, 0]);
+  assert.deepEqual([...built.set_rates.data.subarray(8)], [1, 0, 2, 0, 3, 0, 0]);
+  const big = (1n << 64n) + 5n, info = (data: Buffer) => ({ data, executable: false, lamports: 1, owner: p.PROGRAM_ID });
+  const vault = Buffer.concat([Buffer.from(p.DISCRIMINATORS.Vault), a.toBuffer(), b.toBuffer(), Buffer.from([172, 0, 0x7b, 0x0d, 0x88, 0x13]), u128(1n), u128(2n), u128(big), u64(1000n), u64(10n ** 12n), u64(77n)]);
+  const deck = Buffer.concat([Buffer.from(p.DISCRIMINATORS.YieldDeck), a.toBuffer(), Buffer.from([1, 2]), u64(100_000_000n), u64(900n), u128(big), u64(4n)]);
+  assert.deepEqual([vault.length, deck.length], [150, 82]);
+  const token = Buffer.alloc(165); token.writeBigUInt64LE(9n, 64);
+  const s = v.readCoins([info(vault), info(Buffer.concat([Buffer.from(p.DISCRIMINATORS.Claim), u64(500n)])), info(token), null, info(deck), null, null, null]);
+  assert.deepEqual(s.vault, { authority: a, keeper: b, rates: [172, 3451, 5000], cumulative: [1n, 2n, big], updatedAt: 1000, reserve: 10n ** 12n, principal: 77n });
+  assert.deepEqual(s.decks, [{ slot: 1, tier: 2, principal: 100_000_000n, openedAt: 900, lastCumulative: big, collected: 4n }]);
+  assert.deepEqual([s.balance, s.nextClaimAt, s.freeSlot], [9n, 500 + v.CLAIM_SECS, 0]);
+  assert.equal(v.rewards(s.vault!, s.decks[0], 1000 + 365 * 86_400), 50_000_000n); // 50% of 100 tUSD, as in the program's own test
+  assert.equal(v.rewards(s.vault!, s.decks[0], 0), 0n);
+  assert.deepEqual(v.readCoins(Array(8).fill(null)), { vault: null, nextClaimAt: 0, balance: 0n, decks: [], freeSlot: 0 });
+});
+
+test("a Meteora pool's daily fees become a yearly rate, and a wrong or broken reply is refused", () => {
+  const good = { address: POOLS[2].address, is_blacklisted: false, tvl: 1_000_000, fees: { "24h": 1000 }, token_x: { address: POOLS[2].mints[0] }, token_y: { address: POOLS[2].mints[1] } };
+  assert.equal(readPool(POOLS[2], good).bps, 3650);
+  assert.deepEqual([readPool(POOLS[2], { ...good, fees: { "24h": 9000 } })].map((r) => [r.rawBps, r.bps]), [[32850, 5000]]);
+  for (const bad of [null, {}, { ...good, address: POOLS[0].address }, { ...good, token_y: { address: POOLS[0].mints[0] } }, { ...good, is_blacklisted: true }, { ...good, tvl: 10 }, { ...good, tvl: "1000000" }, { ...good, fees: {} }, { ...good, fees: { "24h": -1 } }]) assert.throws(() => readPool(POOLS[2], bad), /Meteora HYPE-SOL/);
 });
 
 test("opening a match, even with a leftover settlement, fits one transaction", () => {

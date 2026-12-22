@@ -15,7 +15,10 @@
     "test:rollup-client": "tsx scripts/test-rollup-client.ts",
     "e2e:rollup": "tsx scripts/e2e-rollup.ts",
     "season:metadata": "tsx scripts/season-setup.ts metadata",
-    "season:setup": "tsx scripts/season-setup.ts"
+    "season:setup": "tsx scripts/season-setup.ts",
+    "yield:dry": "tsx scripts/yield.ts dry",
+    "yield:rates": "tsx scripts/yield.ts rates",
+    "yield:setup": "tsx scripts/yield.ts setup"
   },
   "dependencies": {
     "@hot-labs/near-connect": "^0.12.0",

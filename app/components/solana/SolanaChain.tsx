@@ -1,8 +1,9 @@
 "use client";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import { PublicKey } from "@solana/web3.js";
 import { useCards } from "./Cards";
+import { SendButton } from "./SendButton";
 import { TIERS } from "@/lib/contracts";
 import { ARCADE, type TicketsJson } from "@/lib/game/arcade";
 import { SEASON } from "@/lib/game/catalog";
@@ -130,24 +131,14 @@ function useBuilder(wanted: string | null) {
   return { decks: DECKS, deck, saved: { data, error: data ? undefined : error, refetch: () => { void refresh().catch(() => {}); } } };
 }
 
-const SaveDeck: GameChain["SaveDeck"] = ({ deck, cards, art, onSaved }) => {
-  const { send } = useCards();
-  const { publicKey: me } = useWallet();
-  const [busy, setBusy] = useState(false), [err, setErr] = useState("");
-  const save = async () => {
-    if (!me) return;
-    setBusy(true); setErr("");
-    try { await send(saveDeck(me, deck.tier, cards, art)); onSaved(); } catch (e) { setErr(explain(e)); }
-    setBusy(false);
-  };
-  return <div className="tx"><button disabled={busy || !me} onClick={save}>{busy ? "Confirm in wallet…" : "SAVE MY DECK"}</button>{err && <p className="err" role="alert">{err}</p>}</div>;
-};
+const SaveDeck: GameChain["SaveDeck"] = ({ deck, cards, art, onSaved }) =>
+  <SendButton label="SAVE MY DECK" build={(me) => [saveDeck(me, deck.tier, cards, art)]} onDone={onSaved} />;
 
 const SOLANA: GameChain = {
   name: "Solana",
   prefix: "/solana",
   foot: "Solana devnet · nothing here costs real money",
-  tabs: [["/decks", "MY DECKS"], ["/packs", "PACKS"], ["/arena", "FRIENDS"]],
+  tabs: [["/deposit", "GET COINS"], ["/decks", "MY DECKS"], ["/withdraw", "CASH OUT"], ["/packs", "PACKS"], ["/arena", "FRIENDS"]],
   useAccount: () => useWallet().publicKey?.toBase58() ?? null,
   useCollection, useTickets, useOpenPack, useBuilder, SaveDeck,
   useDeckTiers: () => ALL_TIERS, // every player has the three starter decks

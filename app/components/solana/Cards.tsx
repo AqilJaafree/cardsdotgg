@@ -6,13 +6,16 @@ import { useSigner } from "./useSigner";
 import { sendBase } from "@/lib/rollup/match";
 import { decodePlayer, playerAddress, type PlayerCards } from "@/lib/rollup/program";
 import { readSeason, seasonAccounts, type SeasonState } from "@/lib/rollup/season";
+import { coinAccounts, readCoins, type CoinState } from "@/lib/rollup/vault";
 
-type Loaded = { cards: PlayerCards | null; season: SeasonState };
+type Loaded = { cards: PlayerCards | null; season: SeasonState; coins: CoinState };
 type CardsState = {
   /** Undefined while loading, null when the player has no card account yet. */
   cards?: PlayerCards | null;
   /** The White Flare season, with this player's tickets. Undefined while loading. */
   season?: SeasonState;
+  /** The player's tUSD and yield decks, and the vault's rates. Undefined while loading. */
+  coins?: CoinState;
   error?: Error;
   /** Read everything again and return it. */
   refresh: () => Promise<Loaded | null>;
@@ -21,7 +24,7 @@ type CardsState = {
 };
 const Ctx = createContext<CardsState | null>(null);
 
-/** The connected player's cards, tickets, decks and season, read once for every Solana page. */
+/** The connected player's cards, tickets, decks, coins and season, read once for every Solana page. */
 export function CardsProvider({ children }: { children: ReactNode }) {
   const { connection } = useConnection();
   const { publicKey: me } = useWallet();
@@ -32,8 +35,10 @@ export function CardsProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async () => {
     if (!me) return null;
     try {
-      const [player, ...rest] = await connection.getMultipleAccountsInfo([playerAddress(me), ...seasonAccounts(me)], "confirmed");
-      const loaded = { cards: player ? decodePlayer(player.data) : null, season: readSeason(rest) };
+      const coins = coinAccounts(me);
+      const all = await connection.getMultipleAccountsInfo([playerAddress(me), ...coins, ...seasonAccounts(me)], "confirmed");
+      const player = all[0], at = 1 + coins.length;
+      const loaded = { cards: player ? decodePlayer(player.data) : null, coins: readCoins(all.slice(1, at)), season: readSeason(all.slice(at)) };
       if (current.current === me) setState(loaded);
       return loaded;
     } catch (e) {

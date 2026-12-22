@@ -52,12 +52,23 @@ export const DISCRIMINATORS = {
   retry_season_pack: [25, 83, 12, 234, 54, 126, 60, 190],
   collect_card: [185, 212, 169, 67, 110, 82, 76, 201],
   redeem_card: [131, 111, 251, 88, 180, 136, 12, 25],
+  open_vault: [181, 248, 228, 67, 6, 175, 37, 167],
+  fund_reserve: [17, 82, 71, 222, 117, 210, 58, 12],
+  set_keeper: [102, 94, 23, 78, 157, 222, 243, 214],
+  set_rates: [53, 124, 188, 253, 56, 211, 29, 2],
+  claim_coins: [1, 117, 171, 176, 95, 112, 242, 190],
+  open_yield_deck: [145, 118, 125, 215, 218, 62, 65, 181],
+  collect_yield: [167, 192, 142, 13, 25, 97, 42, 162],
+  cash_out: [1, 110, 57, 58, 159, 157, 243, 192],
   Duel: [126, 229, 210, 60, 177, 135, 124, 224],
   Player: [205, 222, 112, 7, 165, 155, 206, 218],
   Profile: [184, 101, 165, 188, 95, 63, 127, 188],
   Season: [76, 67, 93, 156, 180, 157, 248, 47],
   Pass: [40, 247, 140, 113, 56, 14, 57, 44],
   Redemption: [112, 75, 232, 189, 22, 114, 156, 203],
+  Vault: [211, 8, 232, 43, 2, 152, 117, 119],
+  YieldDeck: [189, 96, 79, 224, 194, 61, 164, 11],
+  Claim: [155, 70, 22, 176, 123, 215, 246, 102],
 } as Record<string, number[]>;
 
 export const signer = (pubkey: PublicKey, isWritable = false): AccountMeta => ({ pubkey, isSigner: true, isWritable });
@@ -132,6 +143,8 @@ export class Reader {
   u16 = () => { const v = this.view.getUint16(this.at, true); this.at += 2; return v; };
   u32 = () => { const v = this.view.getUint32(this.at, true); this.at += 4; return v; };
   i64 = () => { const v = Number(this.view.getBigInt64(this.at, true)); this.at += 8; return v; };
+  u64 = () => { const v = this.view.getBigUint64(this.at, true); this.at += 8; return v; };
+  u128 = () => { const low = this.u64(); return low + (this.u64() << 64n); };
   bits = (bytes: number) => { const on: number[] = []; for (let i = 0; i < bytes; i++) { const b = this.u8(); for (let k = 0; k < 8; k++) if (b >> k & 1) on.push(i * 8 + k); } return on; };
   bytes = (n: number) => Array.from({ length: n }, this.u8);
   key = () => { const v = new PublicKey(this.data.subarray(this.at, this.at + 32)); this.at += 32; return v; };
@@ -207,6 +220,7 @@ const REFUSALS = [
   "That lobby is for another player.", "A deck is 8 different cards.", "You have not unlocked that creature yet.", "You have not unlocked that picture yet.",
   "Each picture can be used once per deck.", "You need a Pack Ticket. Play Stacker in the arcade first.", "Today’s free tickets are used. Come back tomorrow.", "Your last pack is still opening.",
   "Only the owner of the game can do that.", "There is no such card.", "The season is not open right now.", "Every card of the season has been pulled.", "Collect your last card first.", "You need a Season Ticket. Play the Claw first.",
+  "You already claimed today. Come back tomorrow.", "A deck needs at least 10 tUSD.",
 ];
 /** A failed transaction in plain words. */
 export function explain(e: unknown): string {
