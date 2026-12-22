@@ -3,6 +3,10 @@
 //! Solana: `create_duel` + `delegate_duel` (one host signature), `settle` (runs by itself after the match).
 //! Rollup: everything in between. Moves are signed by a session key, cost nothing and need no wallet pop-up.
 use anchor_lang::{prelude::*, solana_program::program::invoke_signed, solana_program::system_instruction, system_program};
+use anchor_spl::{
+    associated_token::AssociatedToken,
+    token::{self, Mint, MintTo, Token, TokenAccount, TransferChecked},
+};
 use ephemeral_rollups_sdk::{
     anchor::{commit, delegate, ephemeral, vrf, vrf_callback},
     cpi::DelegateConfig,
@@ -21,11 +25,13 @@ pub mod elo;
 pub mod engine;
 pub mod season;
 pub mod state;
+pub mod vault;
 
 use collection::Player;
 use engine::{Game, Lineup, Refusal, DECKS, DRAW, NONE};
 use season::{Pass, Redemption, Season, NO_CARD, TOTAL};
 use state::*;
+use vault::{Claim, Vault, YieldDeck};
 
 declare_id!("GUJmyKc6RBEq9MKg4qh4QTxyJWXCAaVmEYJkqFcvoJvs");
 
@@ -38,6 +44,11 @@ pub const COLLECTION_SEED: &[u8] = b"collection";
 pub const CARD_SEED: &[u8] = b"card";
 pub const PASS_SEED: &[u8] = b"pass";
 pub const REDEEM_SEED: &[u8] = b"redeem";
+pub const VAULT_SEED: &[u8] = b"vault";
+pub const COIN_SEED: &[u8] = b"tusd";
+pub const POT_SEED: &[u8] = b"pot";
+pub const CLAIM_SEED: &[u8] = b"claim";
+pub const YIELD_SEED: &[u8] = b"yield";
 
 /// The mover loses after this much silence. Moves take well under a second, so this is thinking time.
 pub const TURN_SECS: i64 = 60;
@@ -415,6 +426,70 @@ pub mod duel {
         // Core refuses this unless the signer owns the card.
         season::burn_card(&a.card, &a.collection, &a.player, &a.system_program)
     }
+
+    /// Solana. Create the test coin and the vault for yield decks. Only the wallet that can upgrade this program.
+    pub fn open_vault(ctx: Context<OpenVault>, keeper: Pubkey, rates: [u16; 3]) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let vault = &mut ctx.accounts.vault;
+        vault.set_inner(Vault { authority: ctx.accounts.authority.key(), keeper, rates: [0; 3], cumulative: [0; 3], updated_at: now, reserve: 0, principal: 0 });
+        vault.set_rates(rates, true, now);
+        Ok(())
+    }
+
+    /// Solana. Mint test coins into the reserve that pays rewards. They can only leave it as rewards.
+    pub fn fund_reserve(ctx: Context<FundReserve>, amount: u64) -> Result<()> {
+        ctx.accounts.vault.reserve += amount;
+        let a = &ctx.accounts;
+        mint_coins(&a.token_program, &a.coin, &a.pot, &a.vault, ctx.bumps.vault, amount)
+    }
+
+    /// Solana. Choose who may update the rates.
+    pub fn set_keeper(ctx: Context<VaultAdmin>, keeper: Pubkey) -> Result<()> {
+        ctx.accounts.vault.keeper = keeper;
+        Ok(())
+    }
+
+    /// Solana. New yearly rates, from the keeper. Each moves by at most 2 points, unless the owner uses `force`.
+    pub fn set_rates(ctx: Context<SetRates>, rates: [u16; 3], force: bool) -> Result<()> {
+        let (signer, vault) = (ctx.accounts.signer.key(), &mut ctx.accounts.vault);
+        require!(signer == vault.authority || (signer == vault.keeper && !force), DuelError::NotTheOwner);
+        vault.set_rates(rates, force, Clock::get()?.unix_timestamp);
+        Ok(())
+    }
+
+    /// Solana. Free test coins, once a day.
+    pub fn claim_coins(ctx: Context<ClaimCoins>) -> Result<()> {
+        ctx.accounts.claim.take(Clock::get()?.unix_timestamp)?;
+        let a = &ctx.accounts;
+        mint_coins(&a.token_program, &a.coin, &a.wallet, &a.vault, ctx.bumps.vault, vault::CLAIM)
+    }
+
+    /// Solana. Put coins in and get a deck that earns.
+    pub fn open_yield_deck(ctx: Context<OpenYieldDeck>, slot: u8, tier: u8, amount: u64) -> Result<()> {
+        require!(slot < vault::MAX_DECKS && tier < DECKS, DuelError::BadDeck);
+        require!(amount >= vault::MIN_DEPOSIT, DuelError::DepositTooSmall);
+        let now = Clock::get()?.unix_timestamp;
+        let a = &mut *ctx.accounts;
+        a.deck.set_inner(YieldDeck { owner: a.player.key(), slot, tier, principal: amount, opened_at: now, last_cumulative: a.vault.cumulative_now(tier, now), collected: 0 });
+        a.vault.principal += amount;
+        let accounts = TransferChecked { from: a.wallet.to_account_info(), mint: a.coin.to_account_info(), to: a.pot.to_account_info(), authority: a.player.to_account_info() };
+        token::transfer_checked(CpiContext::new(a.token_program.key(), accounts), amount, vault::DECIMALS)
+    }
+
+    /// Solana. Pay a deck's rewards to its owner. The deck keeps earning.
+    pub fn collect_yield(ctx: Context<CollectYield>, _slot: u8) -> Result<()> {
+        let a = &mut *ctx.accounts;
+        let rewards = a.vault.take_rewards(&mut a.deck, Clock::get()?.unix_timestamp);
+        pay_coins(&a.token_program, &a.coin, &a.pot, &a.wallet, &a.vault, ctx.bumps.vault, rewards)
+    }
+
+    /// Solana. Close a deck: its coins and rewards go back to the owner.
+    pub fn cash_out(ctx: Context<CashOut>, _slot: u8) -> Result<()> {
+        let a = &mut *ctx.accounts;
+        let rewards = a.vault.take_rewards(&mut a.deck, Clock::get()?.unix_timestamp);
+        a.vault.principal -= a.deck.principal;
+        pay_coins(&a.token_program, &a.coin, &a.pot, &a.wallet, &a.vault, ctx.bumps.vault, a.deck.principal + rewards)
+    }
 }
 
 impl Profile {
@@ -426,6 +501,16 @@ impl Profile {
             _ => self.draws += 1,
         }
     }
+}
+
+fn mint_coins<'info>(token: &Program<'info, Token>, coin: &Account<'info, Mint>, to: &Account<'info, TokenAccount>, vault: &Account<'info, Vault>, bump: u8, amount: u64) -> Result<()> {
+    let accounts = MintTo { mint: coin.to_account_info(), to: to.to_account_info(), authority: vault.to_account_info() };
+    token::mint_to(CpiContext::new_with_signer(token.key(), accounts, &[&[VAULT_SEED, &[bump]]]), amount)
+}
+
+fn pay_coins<'info>(token: &Program<'info, Token>, coin: &Account<'info, Mint>, pot: &Account<'info, TokenAccount>, to: &Account<'info, TokenAccount>, vault: &Account<'info, Vault>, bump: u8, amount: u64) -> Result<()> {
+    let accounts = TransferChecked { from: pot.to_account_info(), mint: coin.to_account_info(), to: to.to_account_info(), authority: vault.to_account_info() };
+    token::transfer_checked(CpiContext::new_with_signer(token.key(), accounts, &[&[VAULT_SEED, &[bump]]]), amount, vault::DECIMALS)
 }
 
 /// The player's saved deck of this type, or the starter deck.
@@ -691,6 +776,126 @@ pub struct RedeemCard<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+pub struct OpenVault<'info> {
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    #[account(init, payer = authority, space = 8 + Vault::INIT_SPACE, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(init, payer = authority, mint::decimals = vault::DECIMALS, mint::authority = vault, seeds = [COIN_SEED], bump)]
+    pub coin: Box<Account<'info, Mint>>,
+    #[account(init, payer = authority, token::mint = coin, token::authority = vault, seeds = [POT_SEED], bump)]
+    pub pot: Box<Account<'info, TokenAccount>>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::Duel>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()) @ DuelError::NotTheOwner)]
+    pub program_data: Box<Account<'info, ProgramData>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct FundReserve<'info> {
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [VAULT_SEED], bump, has_one = authority @ DuelError::NotTheOwner)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(mut, seeds = [COIN_SEED], bump)]
+    pub coin: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [POT_SEED], bump)]
+    pub pot: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct VaultAdmin<'info> {
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [VAULT_SEED], bump, has_one = authority @ DuelError::NotTheOwner)]
+    pub vault: Box<Account<'info, Vault>>,
+}
+
+#[derive(Accounts)]
+pub struct SetRates<'info> {
+    pub signer: Signer<'info>,
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimCoins<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(init_if_needed, payer = player, space = 8 + Claim::INIT_SPACE, seeds = [CLAIM_SEED, player.key().as_ref()], bump)]
+    pub claim: Box<Account<'info, Claim>>,
+    #[account(seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(mut, seeds = [COIN_SEED], bump)]
+    pub coin: Box<Account<'info, Mint>>,
+    #[account(init_if_needed, payer = player, associated_token::mint = coin, associated_token::authority = player)]
+    pub wallet: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct OpenYieldDeck<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(init, payer = player, space = 8 + YieldDeck::INIT_SPACE, seeds = [YIELD_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub deck: Box<Account<'info, YieldDeck>>,
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(seeds = [COIN_SEED], bump)]
+    pub coin: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [POT_SEED], bump)]
+    pub pot: Box<Account<'info, TokenAccount>>,
+    #[account(mut, associated_token::mint = coin, associated_token::authority = player)]
+    pub wallet: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct CollectYield<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [YIELD_SEED, player.key().as_ref(), &[slot]], bump)]
+    pub deck: Box<Account<'info, YieldDeck>>,
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(seeds = [COIN_SEED], bump)]
+    pub coin: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [POT_SEED], bump)]
+    pub pot: Box<Account<'info, TokenAccount>>,
+    #[account(init_if_needed, payer = player, associated_token::mint = coin, associated_token::authority = player)]
+    pub wallet: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(slot: u8)]
+pub struct CashOut<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(mut, seeds = [YIELD_SEED, player.key().as_ref(), &[slot]], bump, close = player)]
+    pub deck: Box<Account<'info, YieldDeck>>,
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: Box<Account<'info, Vault>>,
+    #[account(seeds = [COIN_SEED], bump)]
+    pub coin: Box<Account<'info, Mint>>,
+    #[account(mut, seeds = [POT_SEED], bump)]
+    pub pot: Box<Account<'info, TokenAccount>>,
+    #[account(init_if_needed, payer = player, associated_token::mint = coin, associated_token::authority = player)]
+    pub wallet: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+    pub associated_token_program: Program<'info, AssociatedToken>,
+    pub system_program: Program<'info, System>,
+}
+
 #[vrf]
 #[derive(Accounts)]
 pub struct PlayTurn<'info> {
@@ -800,6 +1005,10 @@ pub enum DuelError {
     CollectFirst,
     #[msg("You need a Season Ticket")]
     NoSeasonTicket,
+    #[msg("Free coins can be claimed once a day")]
+    ClaimedToday,
+    #[msg("A deck needs at least 10 tUSD")]
+    DepositTooSmall,
 }
 
 impl From<Refusal> for DuelError {

@@ -10,6 +10,7 @@ publish = false
 
 [dev-dependencies]
 anchor-lang = "=1.0.2"
+anchor-spl = "=1.0.2"
 duel = { path = "../programs/duel", features = ["no-entrypoint"] }
 ephemeral-rollups-sdk = { version = "=0.18.3", features = ["anchor", "vrf"] }
 magicsvm = "0.3.1"

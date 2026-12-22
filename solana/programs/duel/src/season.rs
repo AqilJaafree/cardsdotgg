@@ -2,7 +2,7 @@
 //! before the season starts. A season pack picks one at random and the player collects it.
 //!
 //! The same rules as near/game/src/arcade.rs and rwa.rs, except that the Claw is free here and limited to one ticket a
-//! day, because this version has no coin.
+//! day.
 use crate::DuelError;
 use anchor_lang::{prelude::*, solana_program::{instruction::Instruction, program::invoke_signed}, system_program};
 
